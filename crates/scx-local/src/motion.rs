@@ -69,7 +69,9 @@
 //! together, `ends` carries the body along its rulings for one unit
 //! per vertex, edge and face.
 
+mod cap;
 mod ends;
+pub use cap::clip_end;
 
 use std::collections::BTreeSet;
 
@@ -184,6 +186,11 @@ pub enum MoveRefusal {
 pub enum MoveUnsupported {
     /// Not enough work remains to carry all records of a straight extrusion.
     CarryExhausted,
+    /// A tilted section ran out of work.
+    ClipBudget {
+        /// The moving end.
+        face: FaceId,
+    },
     /// A NURBS or procedural face with no bounded box to offset over.
     NurbsOffset {
         /// The face.
@@ -759,6 +766,7 @@ impl scx_brep::Located for MoveUnsupported {
             Self::NurbsOffset { face }
             | Self::OffsetFit { face }
             | Self::OffsetUnproven { face }
+            | Self::ClipBudget { face }
             | Self::SpindleOffset { face } => face.loci(),
             Self::CarryExhausted => Vec::new(),
             Self::TangencyUndecided { edge } => edge.loci(),

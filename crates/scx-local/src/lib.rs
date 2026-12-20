@@ -112,7 +112,9 @@ pub use fans::{FanRefusal, FanUnsupported, FansSplit, join_vertex_fans, split_ve
 pub use grown::{LumpBound, emptied_rounds, fallen_lump, open_direction, stands, stranded_faces};
 pub use junction::{remove_crossing_pair, remove_round_junction};
 pub use loops::nurbs_spans;
-pub use motion::{Motion, MoveRefusal, MoveUnsupported, Moved, TANGENT_ANGLE, move_faces};
+pub use motion::{
+    Motion, MoveRefusal, MoveUnsupported, Moved, TANGENT_ANGLE, clip_end, move_faces,
+};
 pub use net_check::{KnotCheck, KnotSkip, NetCheck, RemovedKnot, face_net_check};
 pub use project_trim::{
     ProjectTrim, ProjectTrimError, ProjectTrimRefusal, ProjectTrimUnsupported, ProjectTrimmed,
