@@ -48,6 +48,19 @@ pub(crate) fn prepare_turn(
 }
 
 impl Turn {
+    pub(crate) fn set_radius(&mut self, face: FaceId, radius: Length) -> Result<(), OffsetError> {
+        let c = self
+            .carried
+            .iter_mut()
+            .find(|c| c.face == face && matches!(c.size, AskSize::Radius(_)))
+            .ok_or_else(|| unsupported(face, BlendWhy::Chain))?;
+        // A changed radius may join a neighbouring equal-size group.
+        // Keep the mitre when that happens, including on a later edit.
+        c.linked = true;
+        c.size = AskSize::Radius(radius);
+        Ok(())
+    }
+
     pub(crate) fn apply(
         &self,
         body: &Brep,

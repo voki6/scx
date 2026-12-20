@@ -6,7 +6,12 @@ use crate::OffsetDefect;
 use scx_brep::{FaceSide, Origin, Origins, PartError, op::Report};
 use std::collections::BTreeSet;
 
-fn plan(b: &Brep, id: FaceId, target: &Surface) -> Option<(scx_num::vector3d::Vec3, bool)> {
+fn plan(
+    b: &Brep,
+    id: FaceId,
+    target: &Surface,
+    other: Option<&(FaceId, Surface)>,
+) -> Option<(scx_num::vector3d::Vec3, bool)> {
     let f = b.face(id)?;
     let (Surface::Plane(old), Surface::Plane(new)) = (f.surface(), target) else {
         return None;
@@ -50,6 +55,18 @@ fn plan(b: &Brep, id: FaceId, target: &Surface) -> Option<(scx_num::vector3d::Ve
         } else {
             -1.
         };
+    let lower = if let Some((other_id, Surface::Plane(lower))) = other {
+        if *other_id != base.id()
+            || n.cross(dir).length() > 64. * f64::EPSILON
+            || lower.frame().z().as_vec().dot(bottom.frame().z().as_vec()) <= f64::EPSILON.sqrt()
+        {
+            return None;
+        }
+        lower
+    } else {
+        bottom
+    };
+    let axis = lower.frame().z().as_vec();
     let (before, cos) = (n.dot(dir), m.dot(dir));
     if before <= f64::EPSILON.sqrt() || cos <= f64::EPSILON.sqrt() {
         return None;
@@ -72,12 +89,14 @@ fn plan(b: &Brep, id: FaceId, target: &Surface) -> Option<(scx_num::vector3d::Ve
         let y = x - dir * ((x - p).dot(n) / before);
         let height = (x - bottom.frame().origin()).dot(dir);
         h = h.max(height);
-        minimum = minimum.min(height + (new.frame().origin() - x).dot(m) / cos);
+        let low = (lower.frame().origin() - x).dot(axis) / axis.dot(dir);
+        minimum = minimum.min((new.frame().origin() - x).dot(m) / cos - low);
+        lift = lift.max((lower.frame().origin() - y).dot(axis) / axis.dot(dir));
         lift = lift.max((new.frame().origin() - y).dot(m) / cos);
     }
     // The target height above the fixed end is affine along the
     // projected stock box. Ordinary edits clear of the base stay local.
-    if minimum > b.resolution().zone().mm() || m.cross(dir).length() <= eps {
+    if minimum > b.resolution().zone().mm() || m.cross(axis).length() <= eps {
         return None;
     }
     let step = lift + h;
@@ -91,17 +110,42 @@ pub(super) fn trim(
     b: &Brep,
     id: FaceId,
     target: &Surface,
+    other: Option<&(FaceId, Surface)>,
     cx: &mut Cx<'_>,
 ) -> Result<Option<Done<Moved>>, OffsetError> {
-    let Some((lift, behind)) = plan(b, id, target) else {
+    let Some((lift, behind)) = plan(b, id, target, other) else {
         return Ok(None);
     };
     let mut budget = cx.budget();
+    if other.is_none() {
+        let before = budget.used();
+        let clipped =
+            scx_local::clip_end(b, id, target, cx, &mut budget).map_err(OffsetError::Local)?;
+        cx.scratch.note_charged(budget.used() - before);
+        if let Some(done) = clipped {
+            cx.metered(&mut budget, |cx| crate::join::gate(&done.body, cx))?;
+            return Ok(Some(done));
+        }
+    }
     let raised = super::stage(
         cx,
         &mut budget,
         |cx| {
-            scx_local::move_faces(b, &[id], Motion::Translate(lift), cx).map_err(OffsetError::Local)
+            if let Some(other) = other {
+                let raised = b
+                    .face(id)
+                    .ok_or_else(|| super::topology(&[id]))?
+                    .surface()
+                    .transformed(&scx_num::math::Affine::translation(lift))
+                    .map_err(|_| super::topology(&[id]))?
+                    .0;
+                scx_local::replace_faces(b, &[(id, raised), other.clone()], cx)
+                    .map(Done::kind)
+                    .map_err(OffsetError::Local)
+            } else {
+                scx_local::move_faces(b, &[id], Motion::Translate(lift), cx)
+                    .map_err(OffsetError::Local)
+            }
         },
         |d| Some(&d.report),
     )?;

@@ -625,7 +625,7 @@ fn meets_round(
         })
 }
 
-fn unsupported(face: FaceId, why: BlendWhy) -> OffsetError {
+pub(crate) fn unsupported(face: FaceId, why: BlendWhy) -> OffsetError {
     OffsetError::Unsupported(OffsetUnsupported::Blend { face, why })
 }
 
