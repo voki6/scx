@@ -42,7 +42,15 @@ pub(crate) struct Assembly<'d> {
 impl<'d> Assembly<'d> {
     /// An empty draft with the outside's shell and a solid region's.
     pub(crate) fn new(doc: &'d Document) -> Result<Self, MakeError> {
-        let mut draft = Draft::new();
+        Self::on(Draft::new(), doc)
+    }
+
+    /// The caller records lineage on the draft before finishing it.
+    pub(crate) fn into_draft(self) -> Draft {
+        self.draft
+    }
+
+    pub(crate) fn on(mut draft: Draft, doc: &'d Document) -> Result<Self, MakeError> {
         let outside = draft.add_shell(ShellRecord::new(RegionId::OUTSIDE))?;
         let region = draft.add_region(true)?;
         let solid = draft.add_shell(ShellRecord::new(region))?;

@@ -24,7 +24,9 @@ use core::f64::consts::{FRAC_PI_2, TAU};
 use scx_brep::op::Cx;
 use std::sync::Arc;
 
-use scx_brep::{Brep, Document, EdgeId, EdgeUse, FaceId, Fin, LoopRecord, UseGeom, VertexId};
+use scx_brep::{
+    Brep, Document, Draft, EdgeId, EdgeUse, FaceId, Fin, LoopRecord, UseGeom, VertexId,
+};
 use scx_curve::{Circle, Curve, Curve2, Line2};
 use scx_num::extent1d::Extent1d;
 use scx_num::fmath;
@@ -171,6 +173,40 @@ fn extruded(
     span: Span,
     cx: &mut Cx<'_>,
 ) -> Result<Made<ExtrudeFaces>, MakeError> {
+    let (draft, faces) = write_extrusion(Draft::new(), region, joins, arcs, frame, span, cx)?;
+    let (body, _) = draft
+        .finish(cx.doc)
+        .map_err(|u| MakeError::Defect(Defect::Finish(u.cause)))?;
+    Ok(Made { body, faces })
+}
+
+/// Write an independent solid as in [`extrude`] into a draft. The returned
+/// face ids belong to that draft, so a caller rebuilding a section can
+/// derive faces from their sources before calling [`Draft::finish`].
+/// The caller checks that the new solid is clear of any retained solids.
+///
+/// # Errors
+///
+/// As [`extrude`], apart from the final checks on the whole draft.
+pub fn extrude_in(
+    draft: Draft,
+    region: &Region,
+    frame: &Frame,
+    span: Span,
+    cx: &mut Cx<'_>,
+) -> Result<(Draft, ExtrudeFaces), MakeError> {
+    write_extrusion(draft, region, &[], Arcs::AsGiven, frame, span, cx)
+}
+
+fn write_extrusion(
+    draft: Draft,
+    region: &Region,
+    joins: &[Vec<bool>],
+    arcs: Arcs,
+    frame: &Frame,
+    span: Span,
+    cx: &mut Cx<'_>,
+) -> Result<(Draft, ExtrudeFaces), MakeError> {
     let doc = cx.doc;
     cx.stop.check()?;
     if region.resolution() != doc.resolution() {
@@ -192,12 +228,9 @@ fn extruded(
         (end, start)
     };
     let place = Place::of(frame);
-    let mut asm = Assembly::new(doc)?;
+    let mut asm = Assembly::on(draft, doc)?;
     let faces = extrude_into(&mut asm, region, joins, arcs, &place, [lo, hi], start < end)?;
-    Ok(Made {
-        body: asm.finish()?,
-        faces,
-    })
+    Ok((asm.into_draft(), faces))
 }
 
 /// The faces of an open extrusion ([`extrude_sheet`]).

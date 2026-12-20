@@ -998,3 +998,36 @@ fn a_nearly_straight_cubic_span_extrudes_as_itself_either_way_round() {
         );
     }
 }
+
+/// A second, separate bar can take its cap's origin from the first.
+/// The first bar stays in the draft and the new ids belong to it.
+#[test]
+fn an_extrusion_in_an_edit_can_name_its_origins() {
+    let d = doc();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&d);
+    let r = region(&[vec![circle([0., 0.], 2., true)]], d.resolution()).unwrap();
+    let first = extrude(&r, &plain(), Span::new(mm(0.), mm(5.)), cx).unwrap();
+    let (mut draft, second) = scx_make::extrude_in(
+        first.body.edit(),
+        &r,
+        &plain(),
+        Span::new(mm(12.), mm(7.)),
+        cx,
+    )
+    .unwrap();
+    draft
+        .derive(second.start, scx_brep::Origin::Face(first.faces.end))
+        .unwrap();
+    let (body, changes) = draft.finish(&d).unwrap();
+    assert_eq!(body.lumps().count(), 2);
+    assert_eq!(counts(&body), (6, 6, 4));
+    assert_eq!(
+        changes.faces.kept(first.faces.end),
+        [first.faces.end, second.start]
+    );
+    let cap = body.face(second.start).unwrap();
+    assert!((cap.uses().next().unwrap().start().point().z - 12.).abs() < 1e-12);
+    let (volume, _, _, _) = volume_and_area(&body, Point3::ORIGIN, 1e-12);
+    assert!(rel(volume, 40. * PI) < 1e-12);
+}

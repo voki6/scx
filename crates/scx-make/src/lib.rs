@@ -92,8 +92,8 @@ pub use editable::{Editable, EditableError, EditableUnsupported, editable_sheet}
 pub use error::{Defect, Dimension, JoinedRoute, MakeError, Refusal, Unsupported};
 pub use extrude::{
     DrawnFaces, ExtrudeFaces, SheetWalls, Span, extrude, extrude_arcs_joined, extrude_drawn,
-    extrude_drawn_arcs_joined, extrude_joined, extrude_sheet, extrude_sheet_arcs_joined,
-    extrude_sheet_joined, ruled_net,
+    extrude_drawn_arcs_joined, extrude_in, extrude_joined, extrude_sheet,
+    extrude_sheet_arcs_joined, extrude_sheet_joined, ruled_net,
 };
 pub use face::{Bound, face};
 pub use face_nurbs::{nurbs_sheet, nurbs_sheet_on_plane};
