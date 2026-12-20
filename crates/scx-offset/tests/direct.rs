@@ -1840,3 +1840,53 @@ fn growing_a_landing_carries_the_entire_joined_top() {
         }
     }
 }
+
+/// The upper face absorbs two treads, loses a post, then lands on
+/// the floor of a blind bore as the rest of the block disappears.
+#[test]
+fn descending_past_a_bore_floor_keeps_the_surviving_cap() {
+    use scx_boolean::{BooleanOp, boolean};
+    let d = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&d);
+    let mut stock = cube(cx);
+    for (x, y, z, h) in [(-9., -10., -17., 20.), (9., 8., -3., 5.)] {
+        let post = scx_make::cylinder(&frame(x, y, z), mm(10.), mm(h), cx).unwrap();
+        stock = boolean(&stock, &post.body, BooleanOp::Union, cx)
+            .unwrap()
+            .body;
+    }
+    for (x, y) in [(-12.5, -14.), (-17., -17.)] {
+        let tool = scx_make::cylinder(&frame(x, y, -10.), mm(4.5), mm(30.), cx).unwrap();
+        let body = boolean(&stock, &tool.body, BooleanOp::Subtract, cx)
+            .unwrap()
+            .body;
+        let lid = top(&body);
+        let at = |b: &Brep, id, dz, cx: &mut Cx<'_>| {
+            direct::move_faces(b, &[id], Motion::Offset(mm(dz)), cx).unwrap()
+        };
+        let zero = at(&body, lid, -10., cx);
+        let check = |b: &Brep, h: f64, cx: &mut Cx<'_>| {
+            assert_eq!(b.faces().len(), 3);
+            assert!((valid(b, cx) - 100. * std::f64::consts::PI * (17. + h)).abs() < 1e-7);
+        };
+        for h in [-10., -10.01, -11., -16.5] {
+            let out = at(&body, lid, h - 10., cx);
+            no_tool(&out.changes);
+            check(&out.body, h, cx);
+            let kept = out.changes.faces.kept(lid);
+            assert_eq!(kept.len(), 1);
+            let [survivor] = kept.as_slice() else {
+                panic!()
+            };
+            assert!(
+                matches!(out.body.face(*survivor).unwrap().surface(),Surface::Plane(p) if (p.frame().origin().z-h).abs()<1e-8)
+            );
+            let joined = zero.changes.faces.kept(lid);
+            let [id] = joined.as_slice() else { panic!() };
+            let again = at(&zero.body, *id, h, cx);
+            check(&again.body, h, cx);
+            assert_eq!(again.changes.faces.kept(*id).len(), 1);
+        }
+    }
+}

@@ -23,7 +23,7 @@ fn level(end: Face<'_>, b: &Brep, direction: f64) -> Option<(f64, bool)> {
     let (p, out) = outward_plane(end)?;
     let eps = 64. * f64::EPSILON;
     let mut next = f64::INFINITY;
-    let mut tread = f64::INFINITY;
+    let mut tread = false;
     for w in neighbours(end) {
         let wall = b.face(w)?;
         match wall.surface() {
@@ -42,15 +42,13 @@ fn level(end: Face<'_>, b: &Brep, direction: f64) -> Option<(f64, bool)> {
             if n.cross(out).length() <= eps && z > b.resolution().zone().mm() {
                 next = next.min(z);
                 if n.dot(out) > 0. {
-                    tread = tread.min(z);
+                    tread = true;
                 }
             }
         }
     }
-    Some((
-        next,
-        tread.is_finite() && tread <= next + b.resolution().zone().mm(),
-    ))
+    // On a fresh gesture a side may vanish before the next tread.
+    Some((next, tread))
 }
 
 fn advance(
@@ -143,6 +141,45 @@ fn advance(
     Ok(super::own(made))
 }
 
+/// A cap cut at an intermediate level has a new id. If the next
+/// level absorbs it into an existing floor, composition forwards its
+/// origins as material from the new face. Transfer the original caps
+/// themselves when they travelled as a whole, so selection follows
+/// the floor both at contact and on the next step.
+fn join_steps(first: Done<Moved>, cap: FaceId, step: Done<Moved>) -> Done<Moved> {
+    let before = &first.changes.faces;
+    let transfer = step
+        .changes
+        .faces
+        .merged
+        .iter()
+        .find(|m| m.absorbed.contains(&cap))
+        .and_then(|m| Some((m.survivor, before.origins(cap)?)))
+        .map(|(survivor, origins)| {
+            let sources: BTreeSet<_> = origins
+                .iter()
+                .filter_map(|&o| match o {
+                    Origin::Face(f) if before.kept(f) == [cap] => Some(f),
+                    _ => None,
+                })
+                .collect();
+            (survivor, sources)
+        });
+    let mut result = first.then(step);
+    let faces = &mut result.changes.faces;
+    if let Some((id, sources)) = transfer
+        && let Some(m) = faces.merged.iter_mut().find(|m| m.survivor == id)
+    {
+        m.taken
+            .retain(|o| !matches!(o,Origin::Face(f) if sources.contains(f)));
+        faces.removed.retain(|f| !sources.contains(f));
+        m.absorbed.extend(sources);
+        m.absorbed.sort_unstable();
+        m.absorbed.dedup();
+    }
+    result
+}
+
 pub(super) fn move_end(
     b: &Brep,
     id: FaceId,
@@ -201,7 +238,7 @@ pub(super) fn move_end(
         let distance = if travel + zone < until { travel } else { until };
         let step = advance(&made.body, *next, distance * direction, cx, &mut budget)?;
         travel -= distance;
-        made = made.then(step);
+        made = join_steps(made, *next, step);
     }
     Err(invalid())
 }
