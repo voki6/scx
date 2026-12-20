@@ -210,9 +210,9 @@ impl State {
         self.direction(along, 1e-3)
     }
 
-    /// The angle classifies the two ends of the run. In the interior
-    /// the corrected step supplies the point and the previous tangent its
-    /// side. Require the normals to resolve a direction there.
+    /// Only a march towards a tangent end with its closing chord
+    /// still too oblique uses the lower floor. There the corrected
+    /// crossing gives the point and the previous tangent its side.
     fn direction(&self, along: Vec3, least: f64) -> Option<Vec3> {
         let d = self.turn()?;
         let len = d.length();
@@ -2329,6 +2329,9 @@ fn march(
     stop: &Stop,
 ) -> Result<Rib, Miss> {
     let tol = pair.tol;
+    // The angle bounds hold throughout the march.
+    let turn_cos = fmath::cos(TURN);
+    let close_cos = fmath::cos(CLOSE_TURN);
     let hmax = len / 8.0;
     let mut h = len / 32.0;
     let mut cur = first;
@@ -2358,7 +2361,9 @@ fn march(
             return arc_rescue(pair, rib, &passed, &last, budget);
         }
         let to_end = last.p - cur.p;
-        if tangent && to_end.length() <= 1.5 * h {
+        let distance = to_end.length();
+        let towards = to_end.dot(t);
+        if tangent && distance <= 1.5 * h {
             if let Some(run) = close(pair, &cur, &last, t, Pieces::One) {
                 rib.close_with(cur, run);
                 break;
@@ -2366,12 +2371,12 @@ fn march(
             pass_over(&mut passed, &rib, cur, &last, t);
             // a tangent end is often where two branches of the cut cross: step short of
             // it so the march does not jump the crossing, and close from nearer
-            if to_end.dot(t) > 0.0 {
-                h = h.min(0.5 * to_end.length());
+            if towards > 0.0 {
+                h = h.min(0.5 * distance);
             }
-        } else if to_end.length() <= 1.5 * h && to_end.dot(t) > 0.0 {
+        } else if distance <= 1.5 * h && towards > 0.0 {
             let tl = last.tangent(t).ok_or(Miss::Declined)?;
-            let d = to_end.length();
+            let d = distance;
             let landed = (|| {
                 let ra = cur.at[0].rates(t)?;
                 let rb = cur.at[1].rates(t)?;
@@ -2382,7 +2387,7 @@ fn march(
                 let st = pair.correct(guess, last.p, tl)?;
                 ((st.p - last.p).length() <= tol).then_some(st)
             })();
-            if t.dot(tl) > fmath::cos(TURN)
+            if t.dot(tl) > turn_cos
                 && !bends(was, cur.p, last.p)
                 && let Some(end) = landed
                 && let Some(c) = pair.chord(&cur, &end, t)
@@ -2402,16 +2407,13 @@ fn march(
             // The normals may come within the tangent angle before the
             // closing chord has turned toward the cut. Where that chord
             // still turns too far, keep stepping along the corrected cut.
-            let tn = if tangent
-                && to_end.dot(t) > 0.0
-                && to_end.dot(t) <= to_end.length() * fmath::cos(CLOSE_TURN)
-            {
+            let tn = if tangent && towards > 0.0 && towards <= distance * close_cos {
                 st.direction(t, EFF_ZERO_SQRT)?
             } else {
                 st.tangent(t)?
             };
             let step = (st.p - cur.p).length();
-            if !(t.dot(tn) > fmath::cos(TURN) && step <= 2.0 * h && step > 0.25 * h)
+            if !(t.dot(tn) > turn_cos && step <= 2.0 * h && step > 0.25 * h)
                 || bends(was, cur.p, st.p)
             {
                 return None;
@@ -2420,14 +2422,14 @@ fn march(
             if tangent && c.sag > TANGENT_SAG * tol {
                 return None;
             }
-            Some((st, tn, c))
+            Some((st, tn, c, step))
         })();
-        if let Some((st, tn, c)) = next {
+        if let Some((st, tn, c, step)) = next {
             // perf: a step turning more than CHORD_COS allows is halved (PF2117), so a rib of
             // small radius takes more steps
             let d = st.p - cur.p;
-            was = (d.length() > 0.0).then(|| d / d.length());
-            run += d.length();
+            was = Some(d / step);
+            run += step;
             rib.push(st, c.on, c.gap);
             cur = st;
             t = tn;
@@ -2442,7 +2444,7 @@ fn march(
             // however far the tangent end is (row PF3781): the chord is proved piece by piece
             // on both surfaces ([`close_in`]), where surfaces that part slowly leave the march
             // short of it by more than its longest step (F21: 0.63 mm of a 4.4 mm seam).
-            let near = tangent && to_end.length() <= hmax;
+            let near = tangent && distance <= hmax;
             if near && let Some(run) = close(pair, &cur, &last, t, Pieces::One) {
                 rib.close_with(cur, run);
                 rib.retried = true;
