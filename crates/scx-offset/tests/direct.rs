@@ -2123,6 +2123,10 @@ fn healing_an_upright_restores_both_mitres_and_the_next_offset() {
         );
         assert_eq!(picks.len(), 3);
         picks.reverse();
+        let raised = direct::move_faces(&b, &[top(&b)], Motion::Offset(mm(2.)), cx).unwrap();
+        let after = direct::delete_faces(&raised.body, &picks, cx).unwrap();
+        let taller = rounded_steps(22., Some(corner), cx);
+        assert!((valid(&after.body, cx) - valid(&taller, cx)).abs() < 1e-6);
         let healed = direct::delete_faces(&b, &picks, cx).unwrap();
         let expected = rounded_steps(20., Some(corner), cx);
         assert_eq!(healed.body.faces().len(), 47);

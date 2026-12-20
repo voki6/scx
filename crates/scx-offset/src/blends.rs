@@ -920,6 +920,25 @@ fn supports_of(body: &Brep, f: FaceId, blend: &Blend) -> Result<Option<[FaceId; 
     let Some(face) = body.face(f) else {
         return Ok(None);
     };
+    // A translated round stores the original blend and a separate
+    // placement. Compare its supports in the same frame as the body.
+    // The base radius and rail parameters are unchanged by translation.
+    let placed = if let Surface::Procedural(p) = face.surface()
+        && let Definition::Blend(surface) = p.definition()
+        && *surface.place() != scx_num::math::Affine::IDENTITY
+        && *surface.place()
+            == scx_num::math::Affine::translation(surface.place().translation_part())
+    {
+        let [a, b] = blend.supports();
+        let image = |s: &Surface| {
+            s.transformed(surface.place())
+                .map(|(s, _)| s)
+                .map_err(|_| unsupported(f, BlendWhy::Supports))
+        };
+        Some([image(a.surface())?, image(b.surface())?])
+    } else {
+        None
+    };
     let mut on: [BTreeSet<FaceId>; 2] = [BTreeSet::new(), BTreeSet::new()];
     let res = body.resolution();
     let own = face.bounding_box();
@@ -930,12 +949,16 @@ fn supports_of(body: &Brep, f: FaceId, blend: &Blend) -> Result<Option<[FaceId; 
             // Without a box only the same record is the same surface.
             let over = g.bounding_box().zip(own).map(|(a, b)| a.union(b));
             for (k, s) in blend.supports().iter().enumerate() {
+                let surface = placed
+                    .as_ref()
+                    .and_then(|v| v.get(k))
+                    .unwrap_or_else(|| s.surface());
                 // One point set, whatever frame: a support whose face had its seam turned
                 // about its axis (the shell's seam step) is the same cylinder on another
                 // frame, so its round is still this body's.
                 if over.as_ref().map_or_else(
-                    || g.surface() == s.surface(),
-                    |o| same_surface(g.surface(), s.surface(), o, res),
+                    || g.surface() == surface,
+                    |o| same_surface(g.surface(), surface, o, res),
                 ) && let Some(set) = on.get_mut(k)
                 {
                     set.insert(n.face);
