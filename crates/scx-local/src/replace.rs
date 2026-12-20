@@ -8,10 +8,9 @@
 //! faces and `S'(f)` each face's surface after the replacement (the new one on `G`, the old
 //! one elsewhere):
 //!
-//! 1. Each new surface is oriented by the old face: a sphere or torus keeps the old one's
-//!    sense (its side is its own, away from its centre or its tube's); any other is reversed
-//!    where its normal at the face's first vertex points against the old surface's (the pin's
-//!    WR-777 took the old face's middle; a vertex is on both closed forms here).
+//! 1. Each new surface is oriented by the old face. Replacing a cylinder, sphere or torus
+//!    by the same kind preserves its sense. Otherwise compare normals at a point on the
+//!    old face (see [`faces_alike`]).
 //! 2. Every edge with a fin on `G` gets its curve from the closed-form intersection of its
 //!    two faces' new surfaces over a work box (the body's box grown by its diagonal and by how
 //!    far the faces move; an offset's faces each over their own box grown by their margin, as
@@ -5922,14 +5921,13 @@ pub(crate) fn side_points(face: Face<'_>) -> impl Iterator<Item = Point3> + '_ {
     corners.chain(middles)
 }
 
-/// Below this cosine the old and new normals, or an edge's old and new runs, are taken as
-/// square to each other.
 /// Whether surface `new`, a face's new surface, faces the way its old surface `old` does:
 /// `Some(true)` the same way, `Some(false)` against, `None` where neither sense follows the
-/// face. A sphere's or torus's side is its own: its normal points away from its centre or its
-/// tube's for one sense and toward it for the other, wherever the new one stands, so the
-/// senses are compared (sampling a vertex would not do: one far from a moved ring foots on its
-/// inner side). Any other pair is read at the first of the face's points `points` (its
+/// face. On cylinders, spheres and tori the sense says whether
+/// the normal points away from or toward the axis, centre or tube centre. Compare senses
+/// directly: after a move an old vertex can project onto the opposite side of the new
+/// surface, even on a fillet that stays tangent to both supports.
+/// Any other pair is read at the first of the face's points `points` (its
 /// vertices, then any others the caller adds) where both have a normal: alike or against by
 /// more than [`SQUARE`], else `None` (the new surface stands square to the old one there, or
 /// no point has both normals). The replacement turns the new surface by it
@@ -5943,6 +5941,7 @@ pub(crate) fn faces_alike(
     stop: &Stop,
 ) -> Result<Option<bool>, LocalError> {
     match (old, new) {
+        (Surface::Cylinder(a), Surface::Cylinder(b)) => return Ok(Some(a.sense() == b.sense())),
         (Surface::Sphere(a), Surface::Sphere(b)) => return Ok(Some(a.sense() == b.sense())),
         (Surface::Torus(a), Surface::Torus(b)) => return Ok(Some(a.sense() == b.sense())),
         _ => {}
@@ -5980,6 +5979,8 @@ pub(crate) fn faces_alike(
     Ok(None)
 }
 
+/// Below this cosine the old and new normals, or an edge's old and new runs, are taken as
+/// square to each other.
 pub(crate) const SQUARE: f64 = 1.0e-3;
 
 /// Whether `p` stands off `foot` other than along the unit normal `n` there.

@@ -116,6 +116,7 @@ mod probe_loft_thicken;
 mod probe_offset_cases;
 mod probe_rim_chamfer_shell;
 mod probe_spline_boss_top;
+mod rail;
 mod railed_loft_shell;
 mod reblend_beside_boss;
 mod reblend_lineage;
