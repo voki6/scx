@@ -19,7 +19,7 @@ fn neighbours(face: Face<'_>) -> BTreeSet<FaceId> {
 
 /// Positive distance to the next parallel end, on either side of the
 /// material. A side can disappear as well as join another tread.
-fn level(end: Face<'_>, b: &Brep) -> Option<(f64, bool)> {
+fn level(end: Face<'_>, b: &Brep, direction: f64) -> Option<(f64, bool)> {
     let (p, out) = outward_plane(end)?;
     let eps = 64. * f64::EPSILON;
     let mut next = f64::INFINITY;
@@ -38,7 +38,7 @@ fn level(end: Face<'_>, b: &Brep) -> Option<(f64, bool)> {
             let Some((q, n)) = outward_plane(b.face(g)?) else {
                 continue;
             };
-            let z = (p - q).dot(out);
+            let z = (q - p).dot(out) * direction;
             if n.cross(out).length() <= eps && z > b.resolution().zone().mm() {
                 next = next.min(z);
                 if n.dot(out) > 0. {
@@ -47,7 +47,10 @@ fn level(end: Face<'_>, b: &Brep) -> Option<(f64, bool)> {
             }
         }
     }
-    Some((next, tread <= next + b.resolution().zone().mm()))
+    Some((
+        next,
+        tread.is_finite() && tread <= next + b.resolution().zone().mm(),
+    ))
 }
 
 fn advance(
@@ -64,11 +67,11 @@ fn advance(
     };
     let frame = s.frame();
     let (_, out) = outward_plane(face).ok_or_else(invalid)?;
-    let rise = -distance * frame.z().as_vec().dot(out);
+    let rise = distance * frame.z().as_vec().dot(out);
     let span = scx_make::Span::new(Length::from_mm(rise.min(0.)), Length::from_mm(rise.max(0.)));
     let plane = face
         .surface()
-        .transformed(&Affine::translation(-out * distance))
+        .transformed(&Affine::translation(out * distance))
         .map_err(|_| invalid())?
         .0;
     let pieces: Vec<_> = face
@@ -98,13 +101,15 @@ fn advance(
             scx_make::extrude_joined(&profile.region, &profile.joins, frame, span, cx)
         })
         .map_err(|e| super::feature::construction(&e))?;
+    let op = if distance > 0. {
+        scx_boolean::BooleanOp::Union
+    } else {
+        scx_boolean::BooleanOp::Subtract
+    };
     let mut made: Done<Moved> = super::stage(
         cx,
         budget,
-        |cx| {
-            crate::shell::solid_boolean(b, &tool.body, scx_boolean::BooleanOp::Subtract, cx)
-                .map_err(OffsetError::Boolean)
-        },
+        |cx| crate::shell::solid_boolean(b, &tool.body, op, cx).map_err(OffsetError::Boolean),
         |d| Some(&d.report),
     )?
     .kind();
@@ -150,27 +155,29 @@ pub(super) fn move_end(
     let Some((p, out)) = outward_plane(end) else {
         return Ok(None);
     };
-    let mut travel = match (request, target) {
-        (Request::Motion(Motion::Offset(d)), _) => -d.mm(),
+    let signed = match (request, target) {
+        (Request::Motion(Motion::Offset(d)), _) => d.mm(),
         (_, Some(Surface::Plane(t)))
             if t.frame().z().as_vec().cross(out).length() <= 64. * f64::EPSILON =>
         {
-            (p - t.frame().origin()).dot(out)
+            (t.frame().origin() - p).dot(out)
         }
         _ => return Ok(None),
     };
     let zone = b.resolution().zone().mm();
+    let mut travel = signed.abs();
+    let direction = signed.signum();
     if !travel.is_finite() || travel <= zone {
         return Ok(None);
     }
-    let Some((first, true)) = level(end, b) else {
+    let Some((first, true)) = level(end, b, direction) else {
         return Ok(None);
     };
     if travel + zone < first {
         return Ok(None);
     }
     let mut budget = cx.budget();
-    let mut made = advance(b, id, first, cx, &mut budget)?;
+    let mut made = advance(b, id, first * direction, cx, &mut budget)?;
     travel -= first;
     for _ in 0..b.faces().len() {
         if travel <= zone {
@@ -181,14 +188,18 @@ pub(super) fn move_end(
         let [next] = kept.as_slice() else {
             return Err(invalid());
         };
-        let (until, _) =
-            level(made.body.face(*next).ok_or_else(invalid)?, &made.body).ok_or_else(invalid)?;
+        let (until, _) = level(
+            made.body.face(*next).ok_or_else(invalid)?,
+            &made.body,
+            direction,
+        )
+        .ok_or_else(invalid)?;
         // A disappearing wall can uncover a new rail on the other
         // side of a post. Continue with the actual joined footprint,
         // even on the last interval, where the old rails need not
         // extend to the requested support.
         let distance = if travel + zone < until { travel } else { until };
-        let step = advance(&made.body, *next, distance, cx, &mut budget)?;
+        let step = advance(&made.body, *next, distance * direction, cx, &mut budget)?;
         travel -= distance;
         made = made.then(step);
     }

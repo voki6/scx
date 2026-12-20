@@ -1763,3 +1763,80 @@ fn a_blind_bore_can_leave_a_lower_tread_after_reload() {
         }
     }
 }
+
+/// A positive offset grows a lower landing. Once it reaches the top
+/// of the block, the two travel together, including any inner loops.
+#[test]
+fn growing_a_landing_carries_the_entire_joined_top() {
+    use scx_boolean::{BooleanOp, boolean};
+    let d = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&d);
+    for (x, y, round, hole) in [
+        (9., 8., true, false),
+        (-9., -10., true, true),
+        (-12., 0., false, false),
+    ] {
+        let reference = |z: f64, cx: &mut Cx<'_>| {
+            let block = scx_make::block(
+                &frame(-10., -10., -10.),
+                [mm(20.), mm(20.), mm(z.max(10.) + 10.)],
+                cx,
+            )
+            .unwrap()
+            .body;
+            let post = if round {
+                scx_make::cylinder(&frame(x, y, -17.), mm(10.), mm(z + 17.), cx)
+                    .unwrap()
+                    .body
+            } else {
+                scx_make::block(
+                    &frame(x - 5., y - 6., -17.),
+                    [mm(10.), mm(12.), mm(z + 17.)],
+                    cx,
+                )
+                .unwrap()
+                .body
+            };
+            let stock = boolean(&block, &post, BooleanOp::Union, cx).unwrap().body;
+            if !hole {
+                return stock;
+            }
+            let tool = scx_make::cylinder(&frame(x - 3., y - 4., -10.), mm(4.), mm(50.), cx)
+                .unwrap()
+                .body;
+            boolean(&stock, &tool, BooleanOp::Subtract, cx)
+                .unwrap()
+                .body
+        };
+        let b = reference(3., cx);
+        let id=b.faces().find(|f|matches!(f.surface(),Surface::Plane(p) if p.frame().z().as_vec().z.abs()>0.99 && (p.frame().origin().z-3.).abs()<1e-8)).unwrap().id();
+        let lid = top(&b);
+        for z in [9.99, 10., 10.01, 12., 20.] {
+            let want = reference(z, cx);
+            let v = Vec3::Z * (z - 3.);
+            let target = b
+                .face(id)
+                .unwrap()
+                .surface()
+                .transformed(&Affine::translation(v))
+                .unwrap()
+                .0;
+            for out in [
+                direct::move_faces(&b, &[id], Motion::Offset(mm(z - 3.)), cx),
+                direct::move_faces(&b, &[id], Motion::Translate(v), cx),
+                direct::replace_faces(&b, &[(id, target)], cx),
+            ] {
+                let made = out.unwrap_or_else(|e| panic!("{x} {y} {z} {e:?}"));
+                no_tool(&made.changes);
+                assert_eq!(made.body.faces().len(), want.faces().len());
+                assert!((valid(&made.body, cx) - valid(&want, cx)).abs() < 1e-7);
+                let kept = made.changes.faces.kept(id);
+                assert_eq!(kept.len(), 1);
+                if z >= 10. {
+                    assert_eq!(kept, made.changes.faces.kept(lid));
+                }
+            }
+        }
+    }
+}
