@@ -523,6 +523,7 @@ version = "0.1.0"
 dependencies = [
  "rhai",
  "scx-blend",
+ "scx-bodyq",
  "scx-boolean",
  "scx-brep",
  "scx-check",
@@ -906,6 +907,7 @@ dependencies = [
  "cad-values",
  "solidcore-numerics",
  "solidcore-par",
+ "thiserror",
 ]
 
 [[package]]

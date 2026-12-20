@@ -99,10 +99,11 @@ fn point(c: &[H], x: f64) -> Option<Point3> {
 }
 
 /// The pieces of `seg` (index `i`): a line one span of degree one, an arc the pin's
-/// quadratic spans of at most a quarter turn, a free-form span itself.
-fn pieces_of(i: usize, seg: &PathSeg) -> Vec<Piece> {
+/// quadratic spans of at most a quarter turn, a free-form span itself; `None` for a helix
+/// (no rational span is one: the pin has none, and its stations are not read for one).
+fn pieces_of(i: usize, seg: &PathSeg) -> Option<Vec<Piece>> {
     let h = |p: Point3, w: f64| [p.x * w, p.y * w, p.z * w, w];
-    match *seg {
+    Some(match *seg {
         PathSeg::Line { a, b } => vec![Piece {
             ctrl: vec![h(a, 1.0), h(b, 1.0)],
             seg: i,
@@ -152,7 +153,8 @@ fn pieces_of(i: usize, seg: &PathSeg) -> Vec<Piece> {
             k: 0,
             of: 1,
         }],
-    }
+        PathSeg::Helix { .. } => return None,
+    })
 }
 
 /// The pieces joined into one B-spline of degree `degree` (each piece one unit of its
@@ -285,6 +287,7 @@ fn along_seg(seg: &PathSeg, table: Option<&ArcTable>, piece: &Piece, x: f64) -> 
                 x
             }
         }
+        PathSeg::Helix { .. } => return None,
     };
     f.is_finite().then(|| f.clamp(0.0, 1.0))
 }
@@ -292,7 +295,8 @@ fn along_seg(seg: &PathSeg, table: Option<&ArcTable>, piece: &Piece, x: f64) -> 
 /// The pin's stations along `segs` (module docs), at the zone `zone`, as fractions of the
 /// path's arc length (`lengths` each segment's, as the walk measures them, `total` their
 /// sum). A segment's end is its joint's fraction exactly as the walk computes it. `None`
-/// for a span that does not evaluate or a polyline past `MAX_SPLITS` halvings.
+/// for a span that does not evaluate, a polyline past `MAX_SPLITS` halvings, or a helix
+/// (never asked: [`crate::path_sweep`] places a path holding one by its turn rule).
 pub(crate) fn pin_stations(
     segs: &[PathSeg],
     lengths: &[f64],
@@ -301,7 +305,7 @@ pub(crate) fn pin_stations(
 ) -> Option<PinStations> {
     let mut pieces = Vec::new();
     for (i, s) in segs.iter().enumerate() {
-        pieces.extend(pieces_of(i, s));
+        pieces.extend(pieces_of(i, s)?);
     }
     // the joined B-spline's degree: every piece raised to the highest
     // (`scx_nurbs::bezier::elevate`, the pin's `elevate_to_common_degree`)

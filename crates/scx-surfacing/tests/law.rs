@@ -251,7 +251,7 @@ fn a_law_extension_off_a_cylinder() {
 fn law_extensions_refused() {
     let s = square();
     let e = [edge_at(&s, p(10.0, 5.0, 0.0))];
-    for deg in [90.0, -90.0, 120.0, f64::NAN, f64::INFINITY] {
+    for deg in [90.01, -90.01, 120.0, f64::NAN, f64::INFINITY] {
         assert!(
             matches!(
                 law(&s, &e, deg, 5.0),
@@ -618,7 +618,7 @@ fn law_extensions_up_to_refused() {
         LawError::Refused(LawRefusal::Missed)
     );
     assert!(matches!(
-        up_to_plane(&s, &e, 90.0, p(17.0, 0.0, 0.0), x),
+        up_to_plane(&s, &e, 120.0, p(17.0, 0.0, 0.0), x),
         Err(LawError::Refused(LawRefusal::Angle(_)))
     ));
     assert_eq!(
@@ -1060,4 +1060,26 @@ fn a_law_extension_up_to_a_body_stopped_is_told_as_stopped() {
     let part = cuboid(p(-1.0, -1.0, 22.0), [4.0, 13.0, 0.2]);
     let err = up_to_body_stopped(&c, &top, -60.0, &part, "law.missed", 1).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Cancelled, "{err:?}");
+}
+
+/// #31971: a law extension at a right angle stands square to the surface, along its normal:
+/// off the square's edge x = 10, 5 long at 90 degrees, the strip is the plane x = 10 from
+/// z = 0 to 5 (at -90 degrees, to -5), area 100 + 50 (the pin's app test
+/// `extend_perpendicular_stands_square_to_the_surface`).
+#[test]
+fn a_law_extension_at_a_right_angle_stands_along_the_normal() {
+    let s = square();
+    let e = [edge_at(&s, p(10.0, 5.0, 0.0))];
+    for (deg, z) in [(90.0, 5.0), (-90.0, -5.0)] {
+        let out = law(&s, &e, deg, 5.0).unwrap();
+        assert!(rel(area_of(&out), 150.0) < 1e-9, "{deg}: {}", area_of(&out));
+        assert_eq!(out.faces().len(), 2, "{deg}");
+        let (lo, hi) = vertex_box(&out);
+        assert!(
+            (hi.x - 10.0).abs() < 1e-9 && lo.x.abs() < 1e-9,
+            "{deg}: {lo:?} {hi:?}"
+        );
+        let far = if z > 0.0 { hi.z } else { lo.z };
+        assert!((far - z).abs() < 1e-9, "{deg}: {lo:?} {hi:?}");
+    }
 }

@@ -66,8 +66,7 @@ pub enum LawRefusal {
     /// The distance is not finite, positive and at most [`MAX_DISTANCE`].
     Distance(f64),
     /// The angle is not finite or lies past
-    /// [`ANGLE_LIMIT`](scx_surface::ruled_strip::ANGLE_LIMIT) either way: at a right angle the
-    /// strip would stand along the surface's normal, no extension of it.
+    /// [`ANGLE_LIMIT`](scx_surface::ruled_strip::ANGLE_LIMIT), a right angle, either way.
     Angle(f64),
     /// No edge is picked.
     NoEdges,
@@ -130,7 +129,7 @@ impl fmt::Display for LawRefusal {
             ),
             Self::Angle(a) => write!(
                 f,
-                "the law extension's angle {a} does not lie strictly between -90 and 90 degrees"
+                "the law extension's angle {a} does not lie between -90 and 90 degrees"
             ),
             Self::NoEdges => f.write_str("pick the edges to extend"),
             Self::NotBoundary(_) => f.write_str(
@@ -240,7 +239,8 @@ fn size_of(body: &Brep) -> f64 {
 }
 
 /// The sheet `body` with its boundary `edges` (one chain) extended by the law strip at `angle`
-/// (radians, strictly within a right angle either way; 0 tangent to the surface) reaching
+/// (radians, within a right angle either way, where it stands along the surface's normal; 0
+/// tangent to the surface) reaching
 /// `distance` (the pin's `extend_surface` in `ExtendMode::Law` by a distance; the
 /// [module](self) says how). The result is one sheet: `body`'s faces kept (operand 0 of the
 /// changes), the strip's faces made from the edges they stand on (operand 1).

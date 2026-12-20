@@ -1,0 +1,119 @@
+points 1
+pin 64e7045992
+
+point rounded
+  note The block's top-left edge rounded 10, the hole through; no second blend.
+  mode sample
+  param R 10.0
+  param d 8.0
+  param hx 10.0
+  param nurbs off
+  param second none
+  pin {"area":6887.864036564574,"edges":18,"faces":7,"outcome":"valid","rank":4,"vertices":12,"volume":23154.281738245292}
+  expect match
+
+point rim_chamfer_small
+  note The hole's whole rim chamfered 0.5: the arcs on the top and on the round, one chain (the round's face carries the origins of the faces it joins).
+  mode sample
+  param R 10.0
+  param d 0.5
+  param hx 10.0
+  param nurbs off
+  param second chamfer
+  pin {"area":6877.20202765247,"edges":24,"faces":10,"outcome":"valid","rank":4,"vertices":15,"volume":23150.32315399688}
+  expect match
+
+point rim_round_small
+  note The hole's whole rim rounded 0.5 over the earlier round.
+  mode sample
+  param R 10.0
+  param d 0.5
+  param hx 10.0
+  param nurbs off
+  param second round
+  pin {"area":6877.5899332333265,"edges":24,"faces":10,"outcome":"valid","rank":4,"vertices":15,"volume":23151.572285776732}
+  expect match
+
+point rim_chamfer_1
+  note Chamfer 1 of the whole rim: both build.
+  mode sample
+  param R 10.0
+  param d 1.0
+  param hx 10.0
+  param nurbs off
+  param second chamfer
+  pin {"area":6866.924364966672,"edges":24,"faces":10,"outcome":"valid","rank":4,"vertices":15,"volume":23138.07505716469}
+  expect match
+
+point rim_chamfer_4
+  note Chamfer 4: both build, the pin 14.3 mm3 above scx and with one face more (its own setback law where the rim crosses the round's tangent line).
+  row PF5366
+  mode sample
+  param R 10.0
+  param d 4.0
+  param hx 10.0
+  param nurbs off
+  param second chamfer
+  pin {"area":6811.277772109048,"edges":24,"faces":10,"outcome":"valid","rank":4,"vertices":15,"volume":22859.5789866338}
+  expect known
+  scx {"area":6807.451438503426,"edges":22,"faces":9,"outcome":"warned","rank":3,"vertices":14,"volume":22845.320179904917}
+
+point rim_chamfer
+  note The default, chamfer 8: scx builds PF5366's truth 21698.958397 mm3; the pin builds 21705.536770 to its own setback law.
+  row PF5366
+  mode sample
+  param R 10.0
+  param d 8.0
+  param hx 10.0
+  param nurbs off
+  param second chamfer
+  pin {"area":6745.689115732276,"edges":24,"faces":10,"outcome":"valid","rank":4,"vertices":15,"volume":21705.536770057228}
+  expect known
+  scx {"area":6724.940648865535,"edges":22,"faces":9,"outcome":"warned","rank":3,"vertices":14,"volume":21698.95839694739}
+
+point through_9
+  note Chamfer 9, its foot through the bottom: scx builds PF5366's truth 21250.603204 mm3; the pin refuses (BlendFailed).
+  row PF5366
+  mode sample
+  param R 10.0
+  param d 9.0
+  param hx 10.0
+  param nurbs off
+  param second chamfer
+  pin {"area":null,"kind":"pin","name":"BlendFailed","node":8,"outcome":"BlendFailed","rank":0,"volume":null}
+  expect ahead
+
+point through_10
+  note Chamfer 10: expected 20749.4388 mm3 (PF5366's truth); both refuse.
+  row PF5366
+  mode sample
+  param R 10.0
+  param d 10.0
+  param hx 10.0
+  param nurbs off
+  param second chamfer
+  pin {"area":null,"kind":"pin","name":"BlendFailed","node":8,"outcome":"BlendFailed","rank":0,"volume":null}
+  expect match
+
+point through_max
+  note Chamfer 10 pi / 3, the foot at the round's lower end: expected 20503.439849 mm3 (PF5366's truth); both refuse.
+  row PF5366
+  mode sample
+  param R 10.0
+  param d 10.471975511965976
+  param hx 10.0
+  param nurbs off
+  param second chamfer
+  pin {"area":null,"kind":"pin","name":"NoRoom","node":8,"outcome":"NoRoom","rank":0,"volume":null}
+  expect match
+
+point rim_round_2
+  note The whole rim rounded 2 over the earlier round: both build.
+  mode sample
+  param R 10.0
+  param d 2.0
+  param hx 10.0
+  param nurbs off
+  param second round
+  pin {"area":6840.734080430312,"edges":24,"faces":10,"outcome":"valid","rank":4,"vertices":15,"volume":23092.68912641329}
+  expect match

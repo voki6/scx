@@ -1,0 +1,42 @@
+points 1
+pin 64e7045992
+
+point wedge_only
+  note The wedge, dimple and notch, no blend.
+  mode sample
+  param R 10.0
+  param blend none
+  param nurbs off
+  param r 1.0
+  pin {"area":1878.00378554716,"edges":25,"faces":10,"outcome":"valid","rank":4,"vertices":17,"volume":2815.788591268054}
+  expect match
+
+point round_1
+  note The default: the dimple/notch curves rounded 1.
+  mode sample
+  param R 10.0
+  param blend round
+  param nurbs off
+  param r 1.0
+  pin {"area":1854.980633917491,"edges":39,"faces":14,"outcome":"valid","rank":4,"vertices":27,"volume":2803.706215233544}
+  expect match
+
+point chamfer_1
+  note The curves chamfered 1.
+  mode sample
+  param R 10.0
+  param blend chamfer
+  param nurbs off
+  param r 1.0
+  pin {"area":1858.4125478219737,"edges":33,"faces":14,"outcome":"valid","rank":4,"vertices":21,"volume":2802.727689328398}
+  expect match
+
+point round_0_5
+  note The curves rounded 0.5.
+  mode sample
+  param R 10.0
+  param blend round
+  param nurbs off
+  param r 0.5
+  pin {"area":1864.9702860593572,"edges":39,"faces":14,"outcome":"valid","rank":4,"vertices":27,"volume":2812.4545857314456}
+  expect match

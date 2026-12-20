@@ -37,7 +37,10 @@
 //! the stations, carried over and not derived: a station per degree of the tangent's turn
 //! plus the twist (corners included), at least a rail's control points less one, between
 //! [`MIN_SKIN_STATIONS`] and [`MAX_SKIN_STATIONS`], evenly in arc length, with every joint
-//! of the path included exactly. Nothing bounds a skin's distance from the law surface
+//! of the path included exactly; a helix whose stations so lie further apart than
+//! [`helix_step`] of its own turn has its stations made again evenly over it
+//! ([`cover_helices`], PF5848: a coil whose tangent barely turns still turns about its
+//! axis). Nothing bounds a skin's distance from the law surface
 //! between them; the walls on step 5's procedural sweep kind replace the count with one the
 //! kind's own bound sets.
 //!
@@ -85,7 +88,7 @@ pub use clear::{Sections, Spread, Stretches};
 pub use rail::{Rail, RailFault};
 pub use walls::{CornerFaces, SweepFaces};
 
-use core::f64::consts::{FRAC_PI_2, PI, TAU};
+use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use core::fmt;
 use scx_brep::op::Cx;
 
@@ -967,7 +970,8 @@ fn across(
 /// # Errors
 ///
 /// [`Refusal::Law`] for a twist or end scale out of range or a rail of no shape, as
-/// [`placements`].
+/// [`placements`]; [`Refusal::HelixStations`] or [`Refusal::HelixPrecision`] for a helix its stations cannot cover
+/// ([`cover_helices`]).
 pub fn fractions(path: &Path, frame: &PathFrame, doc: &Document) -> Result<Vec<f64>, MakeError> {
     check(frame, doc.resolution().zone().mm())?;
     let twist = match frame {
@@ -994,7 +998,163 @@ pub fn fractions(path: &Path, frame: &PathFrame, doc: &Document) -> Result<Vec<f
     out.extend(path.joints().skip(1).map(|(_, at, _)| at));
     out.sort_by(f64::total_cmp);
     out.dedup();
-    Ok(out)
+    // each helix covered by its own turns (PF5848), as `scx_paths`' skin covers its own
+    let joints: Vec<(Piece, f64)> = path.joints().map(|(p, at, _)| (*p, at)).collect();
+    let mut helices = Vec::new();
+    for (i, &(piece, a)) in joints.iter().enumerate() {
+        let Piece::Helix {
+            centre,
+            axis,
+            start,
+            angle,
+            ..
+        } = piece
+        else {
+            continue;
+        };
+        let b = joints.get(i + 1).map_or(1.0, |&(_, b)| b);
+        let d = start - centre;
+        let radius = (d - axis.as_vec() * axis.as_vec().dot(d)).length();
+        helices.push(HelixSpan {
+            piece: i,
+            at: [a, b],
+            radius,
+            angle,
+        });
+    }
+    cover_helices(out, &helices, doc.resolution().zone().mm()).map_err(MakeError::Refused)
+}
+
+/// The step, in radians of its own turn, a skin through stations takes along a helix of
+/// radius `radius` at the zone `zone` (PF5848): no more than an eighth of a turn, so every quarter turn's extreme lies between stations at
+/// most `pi / 4` apart, and no more than the turn over which the cubic through the stations
+/// leaves the circle the helix projects to by the zone, `(384 zone / (5 r))^(1/4)`: the
+/// cubic spline interpolation bound `5 h^4 max |f''''| / 384` with `h = r step` and
+/// `|f''''| = 1 / r^3` on that circle. Sampled, as the skin is (`Owed::PathSkin`): nothing
+/// bounds the skin between its stations.
+#[must_use]
+pub fn helix_step(radius: f64, zone: f64) -> f64 {
+    let chord = (384.0 * zone / (5.0 * radius)).sqrt().sqrt();
+    if chord.is_finite() && chord > 0.0 {
+        chord.min(FRAC_PI_4)
+    } else {
+        FRAC_PI_4
+    }
+}
+
+/// The intervals a skin needs over a helix of radius `radius` turning `angle` at the zone
+/// `zone`: its turn over [`helix_step`], at least one.
+#[must_use]
+pub fn helix_steps(radius: f64, angle: f64, zone: f64) -> usize {
+    let n = (angle.abs() / helix_step(radius, zone)).ceil();
+    if n.is_finite() && n >= 1.0 {
+        // a count past the most skin stations is refused by the caller
+        n.min(1e9) as usize
+    } else {
+        1
+    }
+}
+
+/// A helix piece of a path, for [`cover_helices`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HelixSpan {
+    /// The piece (a point path's segment).
+    pub piece: usize,
+    /// The fractions of the path where it starts and ends.
+    pub at: [f64; 2],
+    /// Its radius (mm).
+    pub radius: f64,
+    /// Its turn (radians, either sign).
+    pub angle: f64,
+}
+
+/// The station fractions `at` (increasing, each helix's ends among them) with every helix of
+/// `helices` covered by its own turns (PF5848): where two stations on a helix (or a station
+/// and the helix's end) are more than [`helix_step`] of its turn apart, the stations inside
+/// it are made again evenly, [`helix_steps`] intervals and never fewer than it had;
+/// elsewhere, and on a helix already covered, they stay as they are (the neighbouring spans
+/// keep theirs). Decided by the geometry alone, the same on `scx_make`'s and `scx_paths`'
+/// skins.
+///
+/// The budget is the whole skin's, not each helix's: once covered it takes at most
+/// [`MAX_HELIX_SKIN_STATIONS`] intervals (or the intervals `at` already had, joints
+/// included, where those are more), counted before any is made. The step is met or the
+/// skin refused; brep-bench's forty turns of radius 10 ask 2685.
+///
+/// # Errors
+///
+/// [`Refusal::HelixStations`] where the covered skin would take more intervals than that
+/// (`piece` the first helix asking most); [`Refusal::HelixPrecision`] for a helix whose stations
+/// cannot be told apart in the path's fractions (a helix too small a part of a long path),
+/// or that are not within its step once made.
+pub fn cover_helices(
+    mut at: Vec<f64>,
+    helices: &[HelixSpan],
+    zone: f64,
+) -> Result<Vec<f64>, Refusal> {
+    let inside = |u: f64, h: &HelixSpan| u > h.at[0] && u < h.at[1];
+    let mut plan = Vec::new();
+    for h in helices {
+        let [a, b] = h.at;
+        if b.partial_cmp(&a) != Some(core::cmp::Ordering::Greater) {
+            return Err(Refusal::HelixPrecision { piece: h.piece });
+        }
+        if !helix_covered(&at, h, zone) {
+            // its steps, never fewer intervals than it had: the count charged and made
+            let had = at.iter().filter(|&&u| inside(u, h)).count() + 1;
+            plan.push((h, helix_steps(h.radius, h.angle, zone).max(had)));
+        }
+    }
+    // the first of those asking most
+    if let Some(&(big, _)) = plan.iter().rev().max_by_key(|&&(_, n)| n) {
+        let kept = at
+            .iter()
+            .filter(|&&u| !plan.iter().any(|&(h, _)| inside(u, h)))
+            .count();
+        let needed = plan
+            .iter()
+            .fold(kept.saturating_sub(1), |s, &(_, n)| s.saturating_add(n - 1));
+        if needed > MAX_HELIX_SKIN_STATIONS.max(at.len().saturating_sub(1)) {
+            return Err(Refusal::HelixStations {
+                piece: big.piece,
+                needed,
+            });
+        }
+        for &(h, n) in &plan {
+            let [a, b] = h.at;
+            at.retain(|&u| !inside(u, h));
+            at.extend((1..n).map(|k| a + (b - a) * (k as f64 / n as f64)));
+        }
+        at.sort_by(f64::total_cmp);
+    }
+    // what is representable: every interval on a helix a real one, within its step
+    match helices.iter().find(|h| !helix_covered(&at, h, zone)) {
+        Some(h) => Err(Refusal::HelixPrecision { piece: h.piece }),
+        None => Ok(at),
+    }
+}
+
+/// The most intervals [`cover_helices`] lets a skin with a helix take: twice
+/// [`MAX_SKIN_STATIONS`], the general skin's, as a helix's turns need a station each
+/// [`helix_step`] of its own turn however little its tangent turns (forty turns of radius 10
+/// take 2685; past about 61 turns of radius 10 or 101 of radius 1 a skin is refused).
+pub const MAX_HELIX_SKIN_STATIONS: usize = 2 * MAX_SKIN_STATIONS;
+
+/// Whether the stations `at` on `h` (and its ends) are each a real interval apart and within
+/// [`helix_step`] of its turn.
+fn helix_covered(at: &[f64], h: &HelixSpan, zone: f64) -> bool {
+    let [a, b] = h.at;
+    let step = helix_step(h.radius, zone) * (1.0 + 1e-9);
+    let per = h.angle.abs() / (b - a);
+    let mut last = a;
+    at.iter()
+        .filter(|&&u| u > a && u < b)
+        .chain(core::iter::once(&b))
+        .all(|&u| {
+            let gap = u - last;
+            last = u;
+            gap > 0.0 && gap * per <= step
+        })
 }
 
 /// The sine of the angle within which a path's lines lie square to an upright sweep's

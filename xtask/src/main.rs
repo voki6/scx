@@ -5,7 +5,7 @@
 //!   (normal, build or dev) only on libraries listed above it and on the external crates
 //!   `layers.txt` `[external]` names (none today). The differential-test crates may
 //!   depend on any library, alone on the pinned solidcore (`solidcore`, `solidcore-record`,
-//!   `solidcore-convert`, `solidcore-step`, `solidcore-ops`, `cad-values`) and on the `[difftest-external]` crates as
+//!   `solidcore-convert`, `solidcore-step`, `solidcore-ops`, `cad-values`, `solidcore-tess`) and on the `[difftest-external]` crates as
 //!   dev-dependencies only; tool crates depend on no
 //!   workspace crate. The test-kit crates (`[testkit]`) may depend on any library, are
 //!   depended on only as a dev-dependency (by a library, difftest or bench crate), and say
@@ -256,7 +256,8 @@ fn bench(root: &Path) -> Result<String, String> {
 /// solidcore, its record crate (the Part 21 reader `scx-p21` is compared with), and its
 /// conversion and STEP reader (the healer count over STEP files, `examples/heal_count`), and
 /// its application operations (the step-7 difftest `t_slice7` sets them beside scx's entries),
-/// and its kernel-neutral values (`cad-values`), which its record types re-export.
+/// and its kernel-neutral values (`cad-values`), which its record types re-export, and its
+/// display mesher (`solidcore-tess`, the case lab's solidcore view draws the pin's own mesh).
 const PINNED: &[&str] = &[
     "solidcore",
     "solidcore-record",
@@ -264,6 +265,7 @@ const PINNED: &[&str] = &[
     "solidcore-step",
     "solidcore-ops",
     "cad-values",
+    "solidcore-tess",
 ];
 
 /// The difftest crates that build without the pin (80 QK14): they read the pin's recorded
@@ -650,6 +652,8 @@ fn check_layers(layers: &Layers, crates: &[Manifest]) -> String {
                         Some(Role::Library(_)),
                     )
                     | (Role::Lab | Role::LabPin, Some(Role::Lab)) => true,
+                    // The lab's viewer computes the comparison in-process (PF5889).
+                    (Role::LabPin, Some(Role::LabPin)) => name == "scx-lab-view",
                     (
                         Role::Library(_) | Role::Difftest | Role::Bench | Role::Lab | Role::LabPin,
                         Some(Role::Testkit),
@@ -2061,6 +2065,33 @@ mod tests {
         assert!(e.contains("x may not depend on z\n"), "{e}");
         assert!(e.contains("x may not depend on solidcore"), "{e}");
         assert!(e.contains("z is a lab crate: its manifest must say"), "{e}");
+    }
+
+    /// The lab's viewer alone may depend on the lab-pin crate (PF5889: it computes the
+    /// comparison in-process); another lab-pin crate may not.
+    #[test]
+    fn the_viewer_alone_depends_on_the_lab_pin_crate() {
+        let l = parse_layers(&format!(
+            "{LAYERS}[lab]\nx\n[lab-pin]\nz\nscx-lab-view\nw\n[lab-external]\nrhai\n"
+        ))
+        .unwrap();
+        let base = [
+            ("a", &[][..]),
+            ("b", &["a"][..]),
+            ("d", &[][..]),
+            ("k", &[][..]),
+            ("m", &[][..]),
+            ("t", &[][..]),
+            ("x", &["b"][..]),
+            ("z", &["x", "solidcore"][..]),
+        ];
+        let mut good = base.to_vec();
+        good.extend([("scx-lab-view", &["z", "x"][..]), ("w", &[][..])]);
+        assert_eq!(check_layers(&l, &crates(&good)), "");
+        let mut bad = base.to_vec();
+        bad.extend([("scx-lab-view", &[][..]), ("w", &["z"][..])]);
+        let e = check_layers(&l, &crates(&bad));
+        assert!(e.contains("w may not depend on z\n"), "{e}");
     }
 
     #[test]

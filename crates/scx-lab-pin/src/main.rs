@@ -2,19 +2,26 @@
 //! `scx-lab-pin`: the case lab's points built on scx and on the pinned solidcore, side by side.
 //!
 //! ```text
-//! scx-lab-pin run CASE.rhai [k=v ...] [--mode M] [--check C] [--bodies] [--timing]
-//!                                                             one point, one JSON line
+//! scx-lab-pin run CASE.rhai [k=v ...] [--mode M] [--check C] [--bodies] [--scx-check]
+//!                    [--timing]                               one point, one JSON line
 //!                                                             (and its timing line)
 //! scx-lab-pin sweep CASE.rhai [--sweep NAME] [--mode M]       every grid point, JSON Lines,
 //!                                                             then a summary line
 //! scx-lab-pin gate CASE.rhai [--mode M]                       the points proposed for pinning
+//! scx-lab-pin points refresh CASE.rhai FILE.points --pin SHA  the pin's recorded answers at every
+//!                                                             test point, rebuilt (PF5896)
+//! scx-lab-pin points add CASE.rhai FILE.points NAME [k=v ...] [--note T] [--row PFxxxx]
+//!                        [--signature S] [--mode M] [--known] [--pin SHA]   a new test point, its
+//!                                                             expectation what scx does
 //! ```
 //!
 //! `M` is scx's proof mode, prove (the default) or sample. `C` is the scope scx's shown body is
 //! checked at: full (the default) or feature, every test but the face pairs, for a viewer's
 //! per-edit ask (D77; the face pairs are nearly all of Full's cost, row PF5778, and the pin
 //! asks none at any level). `--bodies` adds both bodies' text
-//! records, for a viewer; `--timing` (run only) prints a second line, `{"timing":{...}}`, the
+//! records and the pin's own display mesh of its body with its faces' kinds and areas, for a
+//! viewer's solidcore view (PF5920); `--scx-check` (run only) adds scx's Full check of the
+//! pin's body read into scx, finding by finding beside the pin's check; `--timing` (run only) prints a second line, `{"timing":{...}}`, the
 //! wall seconds of each part (scx's build, measures and check, the pin's build, check,
 //! measures and record, the bodies' comparison) and of the whole run from the program's
 //! start (`total_s`, the point's line written): the point's line is the same with or without
@@ -34,15 +41,28 @@ use scx_lab::case::Value;
 use scx_lab::json::Json;
 use scx_lab::run::Scope;
 use scx_lab::{Mode, Point, sweep};
-use scx_lab_pin::{SideBySide, Standing, check_name, check_named, compare_point};
+use scx_lab_pin::view::Asks;
+use scx_lab_pin::{SideBySide, Standing, check_name, check_named, compare_point_asked, points};
 
 struct Options {
     mode: Mode,
     check: Scope,
     sweep: Option<String>,
     bodies: bool,
+    scx_check: bool,
     timing: bool,
     point: Point,
+}
+
+impl Options {
+    /// What the comparison computes besides the numbers: the pin's mesh with the bodies, scx's
+    /// check of the pin's body when asked.
+    const fn asks(&self) -> Asks {
+        Asks {
+            pin_mesh: self.bodies,
+            scx_check: self.scx_check,
+        }
+    }
 }
 
 /// The options after `CMD CASE.rhai`, those `cmd` does not take refused.
@@ -52,6 +72,7 @@ fn options(cmd: &str, args: &[String]) -> Result<Options, String> {
         check: Scope::Full,
         sweep: None,
         bodies: false,
+        scx_check: false,
         timing: false,
         point: Point::new(),
     };
@@ -77,6 +98,9 @@ fn options(cmd: &str, args: &[String]) -> Result<Options, String> {
             }
             "--sweep" => return Err(format!("{cmd}: --sweep is sweep's alone")),
             "--bodies" => o.bodies = true,
+            "--scx-check" if o.scx_check => return Err("--scx-check given twice".to_string()),
+            "--scx-check" if cmd == "run" => o.scx_check = true,
+            "--scx-check" => return Err(format!("{cmd}: --scx-check is run's alone")),
             "--timing" if o.timing => return Err("--timing given twice".to_string()),
             "--timing" if cmd == "run" => o.timing = true,
             "--timing" => return Err(format!("{cmd}: --timing is run's alone")),
@@ -162,17 +186,108 @@ fn wall() -> f64 {
         .as_secs_f64()
 }
 
+/// `points refresh|add ...` (module docs): the test points file rewritten in place.
+fn points_cmd(rest: &[String]) -> Result<bool, String> {
+    use scx_lab::points::PointFile;
+    let usage = "usage: scx-lab-pin points refresh CASE.rhai FILE.points --pin SHA | points add CASE.rhai FILE.points NAME [k=v ...] [--note T] [--row PFxxxx] [--signature S] [--mode M] [--pin SHA]";
+    let [sub, case, file, args @ ..] = rest else {
+        return Err(usage.to_string());
+    };
+    let source = std::fs::read_to_string(case).map_err(|e| format!("{case}: {e}"))?;
+    let text = std::fs::read_to_string(file).ok();
+    let (mut sha, mut note, mut row, mut signature) = (None, None, None, None);
+    let mut mode = Mode::Sample;
+    let mut known = false;
+    let mut name = None;
+    let mut values = Point::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |what: &str| it.next().cloned().ok_or_else(|| format!("{what}: a value"));
+        match a.as_str() {
+            "--pin" => sha = Some(value("--pin")?),
+            "--known" => known = true,
+            "--note" => note = Some(value("--note")?),
+            "--row" => row = Some(value("--row")?),
+            "--signature" => signature = Some(value("--signature")?),
+            "--mode" => {
+                let m = value("--mode")?;
+                mode = Mode::named(&m).ok_or_else(|| format!("--mode: {m}"))?;
+            }
+            kv if kv.starts_with("--") => return Err(format!("no option {kv}")),
+            kv if sub == "add" && name.is_none() => name = Some(kv.to_string()),
+            kv if sub == "add" => {
+                let (k, v) = kv.split_once('=').ok_or_else(|| format!("not k=v: {kv}"))?;
+                let v = v
+                    .parse::<f64>()
+                    .map_or_else(|_| Value::Text(v.to_string()), Value::Num);
+                if values.insert(k.to_string(), v).is_some() {
+                    return Err(format!("{k} given twice"));
+                }
+            }
+            kv => return Err(format!("{kv}: not for refresh")),
+        }
+    }
+    match sub.as_str() {
+        "refresh" => {
+            let sha = sha.ok_or("refresh: --pin SHA, the pin commit the answers are taken at")?;
+            let text = text.ok_or_else(|| format!("{file}: not readable"))?;
+            let parsed = PointFile::parse(&text).map_err(|e| format!("{file}: {e}"))?;
+            let (out, lines) = points::refresh(&source, &parsed, &sha)?;
+            for l in lines {
+                println!("{l}");
+            }
+            std::fs::write(file, out.to_text()).map_err(|e| format!("{file}: {e}"))?;
+            Ok(true)
+        }
+        "add" => {
+            let name = name.ok_or(usage)?;
+            let mut parsed = match text {
+                Some(t) => PointFile::parse(&t).map_err(|e| format!("{file}: {e}"))?,
+                None => PointFile {
+                    pin_commit: sha.clone().ok_or("a new file needs --pin SHA")?,
+                    points: Vec::new(),
+                },
+            };
+            if sha.as_deref().is_some_and(|s| s != parsed.pin_commit) {
+                return Err(
+                    "--pin differs from the file's pin commit: refresh the file first".to_string(),
+                );
+            }
+            let note = note.ok_or("add: --note TEXT")?;
+            let p = points::add(
+                &source,
+                &mut parsed,
+                &name,
+                &note,
+                row.as_deref(),
+                signature.as_deref(),
+                mode,
+                &values,
+                known,
+            )?;
+            std::fs::write(file, parsed.to_text()).map_err(|e| format!("{file}: {e}"))?;
+            println!("added {} (expect {})", p.name, p.expect.word());
+            Ok(true)
+        }
+        _ => Err(usage.to_string()),
+    }
+}
+
 fn main_() -> Result<bool, String> {
     wall();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "usage: scx-lab-pin run|sweep|gate CASE.rhai [k=v ...] [--mode prove|sample] [--check full|feature] [--sweep NAME] [--bodies] [--timing]";
+    if args.first().map(String::as_str) == Some("points") {
+        return points_cmd(args.get(1..).unwrap_or(&[]));
+    }
+    let usage = "usage: scx-lab-pin run|sweep|gate CASE.rhai [k=v ...] [--mode prove|sample] [--check full|feature] [--sweep NAME] [--bodies] [--scx-check] [--timing]";
     let (cmd, rest) = args.split_first().ok_or(usage)?;
     let (file, rest) = rest.split_first().ok_or(usage)?;
     let source = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
     let o = options(cmd, rest)?;
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     each_point(cmd, &source, &o, |p| {
-        let s = compare_point(&source, p, o.mode, o.check, &wall).map_err(|e| e.to_string())?;
+        let s = compare_point_asked(&source, p, o.mode, o.check, o.asks(), &wall)
+            .map_err(|e| e.to_string())?;
         emit(&s, &o, &mut counts);
         Ok(())
     })?;

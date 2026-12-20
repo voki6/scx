@@ -98,7 +98,8 @@ pub fn path_as_arc(segs: &[PathSeg], gap: f64) -> Option<ArcPath> {
                 start: a,
                 angle: angle.abs(),
             }),
-            PathSeg::Line { .. } | PathSeg::Bezier(_) => None,
+            // a helix is no arc (one that does not rise is read as the helix it was given as)
+            PathSeg::Line { .. } | PathSeg::Helix { .. } | PathSeg::Bezier(_) => None,
         })
         .collect::<Option<Vec<_>>>()?;
     match one_turn(&pieces, gap)? {

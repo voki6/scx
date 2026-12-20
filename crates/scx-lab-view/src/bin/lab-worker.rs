@@ -1,8 +1,10 @@
 // Written for solidcorex. Apache-2.0.
 //! The case lab's worker (D77): in the browser, a Web Worker that runs what the page asks
 //! ([`scx_lab_view::job::serve`]) off the page's thread: one instance builds and meshes the
-//! shown body, another runs its check, so the page stays live while either runs. The page
-//! terminates the checker to cancel a stale check. Natively both run on threads instead, and
+//! shown body, another runs its check, and with the `pin` feature a third compares the case
+//! with the pinned solidcore (PF5889), so the page stays live while any of them runs. The page
+//! terminates the checker or the comparer to cancel stale work. Each answer carries the
+//! seconds its work took on the worker's clock (`serve_timed`). Natively both run on threads instead, and
 //! this program does nothing.
 
 #[cfg(target_arch = "wasm32")]
@@ -15,7 +17,7 @@ fn main() {
         // every message is answered, a report or why there is none
         let out = e.data().as_string().map_or_else(
             || scx_lab_view::wire::failed_text(None, "the ask was not text"),
-            |m| scx_lab_view::job::serve(&m),
+            |m| scx_lab_view::job::serve_timed(&m),
         );
         let _ = reply.post_message(&JsValue::from_str(&out));
     });

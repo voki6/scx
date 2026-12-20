@@ -12,9 +12,10 @@
 //!   undecided, `SsiRefused`, at the sharp edge's cusp), and is
 //!   tangent (G1) across every edge between a round and the patch; the rounds outside the
 //!   corner's setback cube are the straight rounds' closed form, so the corner alone holds
-//!   the difference. Rounds of both convexities keep Auto's two passes under `Setback`. A
-//!   turn under `TurnChoice::MitreFirst` (SolidCraft's default) is set back as under Auto
-//!   (row `PF5594`); an explicitly asked mitre stays a mitre.
+//!   the difference. A turn under `TurnChoice::MitreFirst` (SolidCraft's default) is set
+//!   back as under Auto (row `PF5594`). Rounds of both convexities and an explicitly asked
+//!   mitre or swept turn are refused by name (`setback_unsupported`; row `PF5890`, Brett
+//!   D85), under the blend's style and a pick alike; Auto builds them as before.
 //! - `RollingBall` builds the ball's own corners as Auto does and refuses the rest by name,
 //!   decided on the corner as planned before any pass takes it apart, under the blend's
 //!   style and under a pick at the vertex alike: a sharp edge entering (D65), unequal radii
@@ -34,7 +35,7 @@ use core::f64::consts::PI;
 use scx_blend::rolling_corner::RollingBallWhy;
 use scx_blend::{
     BlendAsk, BlendOptions, Blended, CornerAt, CornerChoice, CornerPickWhy, FillError, InsertError,
-    PlanError, SetBack, Size, TraceError, TurnChoice, blend_with,
+    PlanError, SetBack, SetbackStyleWhy, Size, TraceError, TurnChoice, blend_with,
 };
 use scx_bodyq::{ContinuityTolerances, Limit, Order, continuity, seam_stations};
 use scx_boolean::{BooleanOp, boolean};
@@ -540,42 +541,131 @@ fn a_turn_set_back_has_no_mitre_crease() {
     );
 }
 
-/// Rounds of both convexities (a step's concave tread edge and its two convex edges, r 2)
-/// keep their corner under the setback style: the two passes' torus pieces, to the bit.
-#[test]
-fn a_mixed_corner_keeps_its_two_passes_under_setback() {
+/// The vertex and why of a setback corner refused by name under `opts` (row `PF5890`).
+fn setback_refused_by(
+    body: &Brep,
+    edges: &[(Point3, Point3, f64)],
+    opts: &BlendOptions,
+) -> (Point3, SetbackStyleWhy) {
+    match blended(body, edges, opts) {
+        Err(
+            e @ InsertError::Fill {
+                vertex,
+                cause: FillError::Setback { why, .. },
+            },
+        ) => {
+            assert_eq!(e.name(), "blend_setback_fill");
+            assert_eq!(e.kind(), scx_num::error::ErrorKind::Unsupported);
+            assert!(e.to_string().contains("try Auto"), "{e}");
+            (body.vertex(vertex).unwrap().point(), why)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The setback corner at the corner `at` of `body` asked both ways, as the blend's style and
+/// as a pick at the vertex under Auto: each refused `why` there (row `PF5890`, Brett D85).
+fn setback_refused_both(
+    body: &Brep,
+    edges: &[(Point3, Point3, f64)],
+    base: &BlendOptions,
+    at: Point3,
+    why: SetbackStyleWhy,
+    what: &str,
+) {
+    let whole = BlendOptions {
+        corner: CornerChoice::Setback,
+        ..base.clone()
+    };
+    assert_eq!(
+        setback_refused_by(body, edges, &whole),
+        (at, why),
+        "{what}: blend-wide"
+    );
+    let picked = BlendOptions {
+        corner_at: vec![CornerAt {
+            vertex: vertex(body, at),
+            corner: CornerChoice::Setback,
+        }],
+        ..base.clone()
+    };
+    assert_eq!(
+        setback_refused_by(body, edges, &picked),
+        (at, why),
+        "{what}: picked"
+    );
+}
+
+/// The stepped block: a step's concave tread edge and its two convex edges meeting at `mc`.
+fn stepped() -> (Brep, Point3) {
     let st = block([0.0, -20.0, 0.0], [30.0, 0.0, 10.0]);
     let top = block([0.0, -20.0, 10.0], [15.0, 0.0, 20.0]);
     let st = with_cx(|cx| boolean(&st, &top, BooleanOp::Union, cx))
         .unwrap()
         .body;
-    let mc = p(15.0, 0.0, 10.0);
-    let edges = [
-        (mc, p(15.0, -20.0, 10.0), 2.0),
-        (mc, p(30.0, 0.0, 10.0), 2.0),
-        (mc, p(15.0, 0.0, 20.0), 2.0),
-    ];
-    let auto = blended(&st, &edges, &BlendOptions::default()).unwrap();
-    let set = blended(&st, &edges, &style(CornerChoice::Setback)).unwrap();
-    assert!(set.fills.is_empty());
-    assert_eq!(auto.done.body.faces().count(), 12);
-    assert_eq!(set.done.body.faces().count(), 12);
-    assert_eq!(
-        vol(&auto.done.body).to_bits(),
-        vol(&set.done.body).to_bits()
-    );
-    assert!((vol(&set.done.body) - 8995.842455).abs() < 2e-6);
+    (st, p(15.0, 0.0, 10.0))
 }
 
-/// An explicitly asked mitre turn is built as asked under the setback style.
+/// Rounds of both convexities (the stepped block's concave tread edge and its two convex
+/// edges, r 2, and r 2, 3, 4) under the setback style: the setback fill of circle rounds bends
+/// one way only, so the explicit style refuses by name at the vertex (`setback_unsupported`,
+/// mixed; row `PF5890`, Brett D85), under the blend's style and a pick alike, decided before
+/// the two passes take the corner apart. Auto keeps its two passes, unchanged: 12 faces, no
+/// fill, the volumes recorded on main (V 8995.842455 at r 2; V 8951.069 at r 2, 3, 4).
 #[test]
-fn an_asked_mitre_turn_stays_a_mitre_under_setback() {
-    let opts = BlendOptions {
+fn a_mixed_corner_refuses_the_setback_by_name() {
+    let (st, mc) = stepped();
+    for (r, v, tol) in [
+        ([2.0; 3], 8995.842455, 2e-6),
+        ([2.0, 3.0, 4.0], 8951.069, 5e-4),
+    ] {
+        let edges = [
+            (mc, p(15.0, -20.0, 10.0), r[0]),
+            (mc, p(30.0, 0.0, 10.0), r[1]),
+            (mc, p(15.0, 0.0, 20.0), r[2]),
+        ];
+        let what = format!("{r:?}");
+        setback_refused_both(
+            &st,
+            &edges,
+            &BlendOptions::default(),
+            mc,
+            SetbackStyleWhy::Mixed,
+            &what,
+        );
+        let auto = blended(&st, &edges, &BlendOptions::default()).unwrap();
+        assert!(auto.fills.is_empty(), "{what}");
+        assert_eq!(auto.done.body.faces().count(), 12, "{what}");
+        assert!((vol(&auto.done.body) - v).abs() < tol, "{what}");
+    }
+}
+
+/// An explicitly asked turn, the mitre or the swept turn (the cube's two top rounds, r 4,
+/// turning about the upright), under the setback style: the setback corner would replace the
+/// turn asked, so it is refused by name at the vertex (`setback_unsupported`, explicit turn;
+/// row `PF5890`, Brett D85), under the blend's style and a pick alike. Under Auto the mitre
+/// asked builds as before: 8 faces and the closed form.
+#[test]
+fn an_asked_turn_refuses_the_setback_by_name() {
+    for turn in [TurnChoice::Mitre, TurnChoice::Swept] {
+        let base = BlendOptions {
+            turn,
+            ..BlendOptions::default()
+        };
+        setback_refused_both(
+            &cube(),
+            &three([4.0; 3])[..2],
+            &base,
+            C,
+            SetbackStyleWhy::ExplicitTurn,
+            &format!("{turn:?}"),
+        );
+    }
+    let mitre = BlendOptions {
         turn: TurnChoice::Mitre,
-        corner: CornerChoice::Setback,
         ..BlendOptions::default()
     };
-    let got = blended(&cube(), &three([4.0; 3])[..2], &opts).unwrap();
+    let got = blended(&cube(), &three([4.0; 3])[..2], &mitre).unwrap();
     assert!(got.fills.is_empty());
     assert_eq!(got.done.body.faces().count(), 8);
     assert!((vol(&got.done.body) - 7868.790526).abs() < 2e-6);
@@ -759,6 +849,59 @@ fn unresolved_picks_are_refused_by_name() {
         ..BlendOptions::default()
     };
     assert_eq!(refused(rolling), (v, CornerPickWhy::RollingBallSetback));
+}
+
+/// A style picked at a vertex whose corner has nothing to style (row `PF5890`, Brett D90): the
+/// cube's corner of three chords (r 3) and the end of one round (r 3) at `C`. A pick of the
+/// setback's or the rolling ball's corner there is refused by name at the vertex
+/// (`blend_corner_pick_inapplicable`, saying there is nothing to set back or roll); Auto and
+/// either style asked for the whole blend build the same body, the blend's own style leaving
+/// such a vertex alone.
+#[test]
+fn a_pick_with_nothing_to_style_is_refused_by_name() {
+    let body = cube();
+    let v = vertex(&body, C);
+    let chords: Vec<BlendAsk> = three([3.0; 3])
+        .iter()
+        .map(|&(a, b, r)| BlendAsk {
+            edges: vec![edge(&body, a, b)],
+            size: Size::Radius(mm(r)),
+            section: Section::Chord,
+        })
+        .collect();
+    let end = asks(&body, &three([3.0; 3])[..1]);
+    for (what, asks) in [("chords", chords), ("end", end)] {
+        let run = |opts: &BlendOptions| with_cx(|cx| blend_with(&body, &asks, opts, cx));
+        let auto = run(&BlendOptions::default()).unwrap().done.body;
+        for corner in [CornerChoice::Setback, CornerChoice::RollingBall] {
+            let whole = run(&style(corner)).unwrap_or_else(|e| panic!("{what} {corner:?}: {e}"));
+            assert_eq!(
+                vol(&whole.done.body).to_bits(),
+                vol(&auto).to_bits(),
+                "{what} {corner:?}"
+            );
+            let picked = BlendOptions {
+                corner_at: vec![CornerAt { vertex: v, corner }],
+                ..BlendOptions::default()
+            };
+            match run(&picked) {
+                Err(e @ InsertError::CornerPick { vertex, why }) => {
+                    assert_eq!(
+                        (vertex, why),
+                        (v, CornerPickWhy::Inapplicable(corner)),
+                        "{what}"
+                    );
+                    assert_eq!(why.code(), "blend_corner_pick_inapplicable");
+                    let nothing = match corner {
+                        CornerChoice::RollingBall => "nothing to roll",
+                        _ => "nothing to set back",
+                    };
+                    assert!(e.to_string().contains(nothing), "{what}: {e}");
+                }
+                other => panic!("{what} {corner:?}: {other:?}"),
+            }
+        }
+    }
 }
 
 // ---- RollingBall: the ball's corners, refused by name where there is none (D65, D66) ----

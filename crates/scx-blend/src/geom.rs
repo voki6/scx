@@ -10288,11 +10288,14 @@ fn stopped_past(
             // ends on the face is below the blend's, it passes over the face and is refused
             // so, a chamfer as a round; otherwise the stop is read as before
             Err(crate::runout::Missed::NoCrossing) => {
+                // Boundary brackets are ordered along the march. The rail ends
+                // at b. Stopping the surface test at the midpoint can miss a
+                // crossing in the last half of the bracket.
                 match passes_over_stopped(
                     body,
                     run,
                     (k, f, v),
-                    [t_v, inner, 0.5 * (a + b)],
+                    [t_v, inner, *b],
                     tol,
                     budget,
                     stop,

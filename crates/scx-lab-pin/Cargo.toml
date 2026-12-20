@@ -29,6 +29,8 @@ scx-brep = { path = "../scx-brep" }
 scx-num = { path = "../scx-num" }
 # The pin's body read into scx: its SCBREP05 file through scx's reader.
 scx-import-sc = { path = "../scx-import-sc" }
+# scx's Full check of the pin's body read into scx, beside the pin's own (PF5920).
+scx-check = { path = "../scx-check" }
 # The bodies written for the viewer (scx-record's text record).
 scx-record = { path = "../scx-record" }
 # The pinned solidcore (commit bbb1e5b47b32590da6314fed0638de20104cebe2), as scx-pin-record
@@ -38,6 +40,9 @@ scx-record = { path = "../scx-record" }
 solidcore = { path = "../../.scx-pin/solidcore/crates/solidcore" }
 solidcore-ops = { path = "../../.scx-pin/solidcore/crates/solidcore-ops" }
 solidcore-record = { path = "../../.scx-pin/solidcore/crates/solidcore-record" }
+# The pin's own display mesher (SolidCraft's `Body::mesh` plans with it): the solidcore
+# view's default source draws its mesh of the native body (PF5920).
+solidcore-tess = { path = "../../.scx-pin/solidcore/crates/solidcore-tess" }
 
 
 # Its own workspace (root Cargo.toml `exclude`): it links the pin, which the repository's

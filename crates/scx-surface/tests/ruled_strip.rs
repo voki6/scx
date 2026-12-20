@@ -18,7 +18,7 @@ use core::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6};
 use scx_num::fmath;
 use scx_num::vector3d::Vec3;
 use scx_surface::ruled_strip::{
-    ANGLE_LIMIT, FAR_TOLERANCE, Reach, StripError, cut_away, far_tolerance, folds, halved_length,
+    FAR_TOLERANCE, Reach, StripError, cut_away, far_tolerance, folds, halved_length,
     length_between, ruling_angle, strays, strip_folds, up_to_target,
 };
 
@@ -27,8 +27,17 @@ fn the_ruling_angle_is_measured_from_the_normal() {
     assert_eq!(ruling_angle(0.0), Ok(FRAC_PI_2));
     assert_eq!(ruling_angle(FRAC_PI_6), Ok(FRAC_PI_2 - FRAC_PI_6));
     assert_eq!(ruling_angle(-FRAC_PI_3), Ok(FRAC_PI_2 + FRAC_PI_3));
-    assert!(ruling_angle(ANGLE_LIMIT).is_ok());
-    for a in [FRAC_PI_2, -FRAC_PI_2, 2.0, f64::NAN, f64::INFINITY] {
+    // A right angle stands along the normal, either way: perpendicular to the surface (#31971).
+    assert_eq!(ruling_angle(FRAC_PI_2), Ok(0.0));
+    assert_eq!(ruling_angle(-FRAC_PI_2), Ok(core::f64::consts::PI));
+    assert_eq!(ruling_angle(90f64.to_radians() + 1e-15), Ok(0.0));
+    for a in [
+        FRAC_PI_2 + 1e-6,
+        -FRAC_PI_2 - 1e-6,
+        2.0,
+        f64::NAN,
+        f64::INFINITY,
+    ] {
         assert_eq!(ruling_angle(a), Err(StripError::AngleOutOfRange), "{a}");
     }
 }

@@ -1,0 +1,64 @@
+points 1
+pin 64e7045992
+
+point cut_only
+  note The post cut across, no blend.
+  mode sample
+  param blend none
+  param nurbs off
+  param off 10.0
+  param r 2.0
+  param rc 10.0
+  param seam 0.0
+  pin {"area":1706.3840580614892,"edges":6,"faces":4,"outcome":"valid","rank":4,"vertices":4,"volume":4379.621811886698}
+  expect match
+
+point seam_on_cut
+  note The default: the cut's edges rounded 2, the post's seam ending on the cut's curved edge.
+  mode sample
+  param blend round
+  param nurbs off
+  param off 10.0
+  param r 2.0
+  param rc 10.0
+  param seam 0.0
+  pin {"area":1625.0611891458768,"edges":14,"faces":7,"outcome":"valid","rank":4,"vertices":9,"volume":4304.522871038283}
+  expect match
+
+point seam_90
+  note The seam turned 90 degrees, away from the cut: scx builds; the pin refuses NoRoom.
+  mode sample
+  param blend round
+  param nurbs off
+  param off 10.0
+  param r 2.0
+  param rc 10.0
+  param seam 90.0
+  pin {"area":null,"kind":"pin","name":"NoRoom","node":3,"outcome":"NoRoom","rank":0,"volume":null}
+  expect ahead
+
+point seam_180
+  note The seam turned 180 degrees, on the far side.
+  mode sample
+  param blend round
+  param nurbs off
+  param off 10.0
+  param r 2.0
+  param rc 10.0
+  param seam 180.0
+  pin {"area":1625.0611885402748,"edges":12,"faces":6,"outcome":"valid","rank":4,"vertices":8,"volume":4304.522871038284}
+  expect match
+
+point chamfer_1
+  note The cut's edges chamfered 1: scx refuses blend_corner_solve; the pin builds.
+  row PF5981
+  mode sample
+  param blend chamfer
+  param nurbs off
+  param off 10.0
+  param r 1.0
+  param rc 10.0
+  param seam 0.0
+  pin {"area":1654.2470284827577,"edges":14,"faces":7,"outcome":"valid","rank":4,"vertices":9,"volume":4335.947164352464}
+  expect known
+  scx {"area":null,"kind":"defect","name":"blend_corner_solve","node":3,"outcome":"blend_corner_solve","rank":0,"volume":null}

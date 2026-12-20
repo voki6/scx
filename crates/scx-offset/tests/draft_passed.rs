@@ -163,3 +163,131 @@ fn a_notch_passed_whole_under_a_tilted_top_comes_off_and_the_rest_drafts() {
         refused(&cone, angle, &format!("cone notch, level top {angle}"));
     }
 }
+
+/// The face of `b` on the plane `x = 20`.
+fn plus_x(b: &Brep) -> FaceId {
+    b.faces()
+        .find(|f| match f.surface() {
+            Surface::Plane(p) => {
+                p.frame().z().as_vec().x.abs() > 1.0 - 1e-12
+                    && (p.frame().origin().x - 20.0).abs() < 1e-9
+            }
+            _ => false,
+        })
+        .unwrap()
+        .id()
+}
+
+/// `b`'s face on `x = 20` drafted `angle` inward about the top (`z = 20`), pulled down.
+fn drafted_in_from_the_top(b: &Brep, angle: f64) -> Result<Brep, OffsetError> {
+    let neutral = Plane::new(Frame::new(Point3::new(0.0, 0.0, 20.0), Vec3::Z, Vec3::X).unwrap());
+    let pull = UnitVec3::checked(Vec3::new(0.0, 0.0, -1.0)).unwrap();
+    with_cx(|cx| scx_offset::draft_faces(b, &[plus_x(b)], &neutral, pull, angle, cx))
+        .map(|d| d.body)
+}
+
+/// solidcraft#33411 (pin #33473): a 20 mm cube with a 1.5 chamfer on its bottom +X edge, the
+/// +X face drafted inward about the top. Past `atan(1.5 / 20)` (4.289 degrees) the drafted
+/// plane passes the whole chamfer, which goes: a wedge of 6 faces, 12 edges and 8 vertices,
+/// `8000 - 20 (20 tan a) 20 / 2`. At 4.5 degrees every vertex of the chamfer is beyond the
+/// plane but its box's corner (18.5, y, 1.5) is not, so the pass is proved vertex by vertex.
+/// The cube is made two ways: a chamfered profile extruded (the pin's case of a face with a
+/// tight domain) and a block chamfered. At 4 degrees the chamfer stays (7 faces).
+#[test]
+fn a_draft_past_a_bottom_chamfer_swallows_it() {
+    use scx_blend::{BlendAsk, Chamfer, Size, blend};
+    use scx_num::vector2d::Point2;
+    use scx_planar::{Region, Segment};
+    use scx_surface::blend::Section;
+
+    let doc = Document::default();
+    let pts = [
+        (0.0, 0.0),
+        (18.5, 0.0),
+        (20.0, 1.5),
+        (20.0, 20.0),
+        (0.0, 20.0),
+    ];
+    let segs = (0..5)
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % 5]);
+            Segment::line(Point2::new(a.0, a.1), Point2::new(b.0, b.1))
+        })
+        .collect();
+    let region = Region::new(segs, vec![], doc.resolution()).unwrap();
+    // the profile's plane is xz (its y along z), extruded from y = 0 to 20
+    let xz = Frame::new(Point3::ORIGIN, Vec3::new(0.0, -1.0, 0.0), Vec3::X).unwrap();
+    let extruded = scx_make::extrude(
+        &region,
+        &xz,
+        scx_make::Span::new(mm(-20.0), mm(0.0)),
+        &mut PlainCx::new().cx(&doc),
+    )
+    .unwrap()
+    .body;
+    let block = with_cx(|cx| {
+        scx_make::block(&Frame::WORLD, [mm(20.0), mm(20.0), mm(20.0)], cx)
+            .unwrap()
+            .body
+    });
+    let bottom = block
+        .edges()
+        .find(|e| {
+            let [a, b] = [e.start().point(), e.end().point()];
+            [a, b]
+                .iter()
+                .all(|p| (p.x - 20.0).abs() < 1e-9 && p.z.abs() < 1e-9)
+        })
+        .unwrap()
+        .id();
+    let chamfered = with_cx(|cx| {
+        blend(
+            &block,
+            &[BlendAsk {
+                edges: vec![bottom],
+                size: Size::Chamfer(Chamfer::Equal(mm(1.5))),
+                section: Section::Chord,
+            }],
+            cx,
+        )
+        .unwrap()
+        .done
+        .body
+    });
+    let mut failures = Vec::new();
+    for (what, body, deg) in [
+        ("extruded", &extruded, 25.0),
+        ("chamfered", &chamfered, 4.5),
+        ("chamfered", &chamfered, 25.0),
+        ("chamfered", &chamfered, 4.0),
+    ] {
+        assert_eq!(body.faces().count(), 7, "{what}");
+        let got = match drafted_in_from_the_top(body, deg * DEG) {
+            Ok(b) => b,
+            Err(e) => {
+                failures.push(format!("{what} {deg}: {e:?}"));
+                continue;
+            }
+        };
+        let counts = [
+            got.faces().count(),
+            got.edges().count(),
+            got.vertices().count(),
+        ];
+        let class = class(&got);
+        if deg == 4.0 {
+            if counts[0] != 7 || class != Class::Solid {
+                failures.push(format!("{what} {deg}: {counts:?} {class:?}, not 7 faces"));
+            }
+            continue;
+        }
+        let want = 8000.0 - 0.5 * 20.0 * (20.0 * fmath::tan(deg * DEG)) * 20.0;
+        let v = vol(&got);
+        if counts != [6, 12, 8] || class != Class::Solid || (v - want).abs() > 1e-9 * want {
+            failures.push(format!(
+                "{what} {deg}: {counts:?} {class:?}, volume {v}, not {want}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

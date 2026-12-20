@@ -410,6 +410,51 @@ fn piece_boxes(curve: &Curve, over: Extent1d) -> Option<Vec<Extent3d>> {
     Some(out)
 }
 
+/// Certified enclosures of one kept curve.
+struct Boxes {
+    whole: Option<Extent3d>,
+    pieces: Vec<Extent3d>,
+}
+
+impl Boxes {
+    fn new(curve: &Curve, over: Extent1d) -> Option<Self> {
+        let pieces = piece_boxes(curve, over)?;
+        Some(Self {
+            whole: pieces.iter().copied().reduce(Extent3d::union),
+            pieces,
+        })
+    }
+
+    fn apart(&self, other: &Self, gap: f64) -> bool {
+        // Each piece is inside the union. Fall back to the same piece
+        // comparisons when the two unions do not prove separation.
+        self.whole
+            .zip(other.whole)
+            .is_some_and(|(x, y)| x.min_distance(&y) > gap)
+            || self
+                .pieces
+                .iter()
+                .all(|x| other.pieces.iter().all(|y| x.min_distance(y) > gap))
+    }
+}
+
+/// One rail's bounds for a single call to the band check. Keep failed
+/// enclosures as well, so every pair still falls through to the same tests.
+#[derive(Default)]
+pub(crate) struct BandBounds {
+    rail: core::cell::OnceCell<Option<Boxes>>,
+    width: core::cell::OnceCell<Option<f64>>,
+    run: core::cell::OnceCell<Option<Vec<Boxes>>>,
+}
+
+impl BandBounds {
+    fn boxes(&self, rail: &FaceRail) -> Option<&Boxes> {
+        self.rail
+            .get_or_init(|| Boxes::new(rail.curve(), rail.over()))
+            .as_ref()
+    }
+}
+
 /// Whether `rail` can hold no sample inside the band of `band` beside `run` (the pin's prune,
 /// `band_reach_bound`, #16645), proved on certified piece boxes ([`BAND_PIECES`] a curve):
 /// with `wide` a bound on the band's width ([`band_width_bound`]), a sample inside short of
@@ -419,28 +464,25 @@ fn piece_boxes(curve: &Curve, over: Extent1d) -> Option<Vec<Extent3d>> {
 /// farther than `apart + margin` from the run has none. False where a piece cannot be
 /// enclosed.
 pub(crate) fn band_clear(
-    rail: &FaceRail,
-    band: &FaceRail,
+    (a, rail): (&BandBounds, &FaceRail),
+    (b, band): (&BandBounds, &FaceRail),
     run: &[RunEdge<'_>],
-    wide: f64,
     apart: f64,
     margin: f64,
 ) -> bool {
-    let Some(xs) = piece_boxes(rail.curve(), rail.over()) else {
+    let Some(wide) = *b.width.get_or_init(|| band_width_bound(band, run)) else {
         return false;
     };
-    let apart_from = |ys: &[Extent3d], gap: f64| {
-        xs.iter()
-            .all(|x| ys.iter().all(|y| x.min_distance(y) > gap))
-    };
-    let Some(ys) = piece_boxes(band.curve(), band.over()) else {
+    let (Some(xs), Some(ys)) = (a.boxes(rail), b.boxes(band)) else {
         return false;
     };
-    if !apart_from(&ys, core::f64::consts::SQRT_2 * wide + margin) {
+    if !xs.apart(ys, core::f64::consts::SQRT_2 * wide + margin) {
         return false;
     }
-    run.iter()
-        .all(|x| piece_boxes(x.curve, x.over).is_some_and(|ys| apart_from(&ys, apart + margin)))
+    b.run
+        .get_or_init(|| run.iter().map(|x| Boxes::new(x.curve, x.over)).collect())
+        .as_ref()
+        .is_some_and(|edges| edges.iter().all(|ys| xs.apart(ys, apart + margin)))
 }
 
 /// Whether no point of `rail` can lie inside the band of a straight `band` rail beside `run`
@@ -2351,6 +2393,44 @@ mod tests {
         assert!(wide >= 2.0, "{wide}");
         // a straight edge is read whole: the bound is the width itself, to rounding
         assert!(wide < 2.0 + 1e-12, "{wide}");
+    }
+
+    /// Reuse a band's proof against far and near rails, in both orders.
+    /// Two sloping rails can have overlapping boxes but disjoint pieces.
+    #[test]
+    fn reusing_a_bands_bounds_keeps_each_rail_test_separate() {
+        let edge = Curve::Line(Line::new(p(0.0, 0.0), Vec3::new(100.0, 100.0, 0.0)).unwrap());
+        let mut run = edge_run(&edge);
+        run[0].ends[1] = p(100.0, 100.0);
+        let band = line(p(0.0, 2.0), p(100.0, 102.0));
+        let rails = [150.0, 1.0, 30.0, 2.0].map(|y| line(p(0.0, y), p(100.0, 100.0 + y)));
+        let wide = band_width_bound(&band, &run).unwrap();
+        let apart = 1e-5;
+        let margin = 1e-4;
+        let clear = |rail: &FaceRail| {
+            let pieces = super::piece_boxes(rail.curve(), rail.over()).unwrap();
+            let far = |curve, over, gap| {
+                let other = super::piece_boxes(curve, over).unwrap();
+                pieces
+                    .iter()
+                    .all(|x| other.iter().all(|y| x.min_distance(y) > gap))
+            };
+            far(
+                band.curve(),
+                band.over(),
+                core::f64::consts::SQRT_2 * wide + margin,
+            ) && run.iter().all(|e| far(e.curve, e.over, apart + margin))
+        };
+        let expected = rails.each_ref().map(clear);
+        assert_eq!(expected, [true, false, true, false]);
+        let a: [super::BandBounds; 4] = Default::default();
+        let b = super::BandBounds::default();
+        for i in (0..rails.len()).chain((0..rails.len()).rev()) {
+            assert_eq!(
+                super::band_clear((&a[i], &rails[i]), (&b, &band), &run, apart, margin),
+                expected[i]
+            );
+        }
     }
 
     /// The closed form of the band test on a straight band (row `PF2286`), the band between

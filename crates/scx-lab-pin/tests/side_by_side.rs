@@ -84,7 +84,7 @@ fn seam_near_the_corner_is_built_by_scx_alone() {
     let s = case(
         "sphere_box_fillet",
         &[
-            ("cross", text("face_near_corner")),
+            ("angle", Value::Num(329.03624346792645)),
             ("blend", text("round")),
         ],
     );
@@ -264,12 +264,122 @@ fn each_part_is_timed_by_the_callers_clock_and_never_reaches_the_point() {
                 check: 1.0,
                 measure: 1.0,
                 record: 1.0,
+                // the pin's mesh and scx's check of its body are not asked here
+                mesh: 0.0,
             },
             compare: 1.0,
+            scx_check_of_pin: 0.0,
         }
     );
     assert_eq!(still.timing, Timing::default());
     let j = timed.timing_json();
     assert_eq!(j.get("pin_record_s").and_then(Json::num), Some(1.0));
     assert_eq!(j.get("compare_s").and_then(Json::num), Some(1.0));
+}
+
+/// PF5926: the sphere-box round, where the pin cuts the rounds scx keeps whole (the pin
+/// writes each rolling-ball round as NURBS pieces, three of the four cut in two; scx one
+/// torus a side, the +x side cut by the sphere's seam). The face lists differ (11 against
+/// 13 faces) but, faces joined across split edges, the ten patches agree, the pin's NURBS
+/// rounds are recognised as scx's tori, and every crease piece is proved within reach (the
+/// pin's corner edges within their stated tolerance): the same shape, split otherwise.
+#[test]
+fn the_sphere_box_round_is_the_same_shape_split_otherwise() {
+    let s = case("sphere_box_fillet", &[]);
+    assert_eq!(
+        s.standing,
+        Standing::SameShapeSplit,
+        "{}",
+        s.json(false).line()
+    );
+    let shape = s.shape.as_ref().unwrap().as_ref().unwrap();
+    assert!(shape.same() && shape.split_differs());
+    assert_eq!(shape.layouts.map(|l| l.faces), [11, 13]);
+    assert_eq!(shape.layouts.map(|l| l.patches), [10, 10]);
+    assert_eq!(shape.lone_patches, [0, 0]);
+    assert_eq!(shape.pieces[0], shape.pieces[1]);
+    assert_eq!(shape.proved, shape.pieces[0]);
+    let j = s.json(false);
+    assert_eq!(
+        j.get("pin_vs_scx"),
+        Some(&Json::Str("same_shape_split".to_string()))
+    );
+    assert!(j.get("shape").and_then(|x| x.get("patches")).is_some());
+    // the lists alone still fail: the shape is read only past them
+    assert!(!s.diff.as_ref().unwrap().as_ref().unwrap().holds());
+}
+
+/// The gate point `small_square_corner` (angle 315), where the seam runs through the box's
+/// corner with a 0.5 mm round on a 4 mm box: the volumes differ by 7e-4 mm^3 and the patches
+/// do not agree (10 against 11), a real difference that stays `bodies_differ`.
+#[test]
+fn a_real_difference_at_the_corner_still_differs() {
+    let s = case(
+        "sphere_box_fillet",
+        &[
+            ("angle", Value::Num(315.0)),
+            ("fillet", Value::Num(0.5)),
+            ("w", Value::Num(4.0)),
+        ],
+    );
+    assert_eq!(
+        s.standing,
+        Standing::BodiesDiffer,
+        "{}",
+        s.json(false).line()
+    );
+    let shape = s.shape.as_ref().unwrap().as_ref().unwrap();
+    assert!(!shape.same(), "{}", shape.json().line());
+}
+
+/// PF5895: the NURBS switch on both kernels. The sphere and the box, united with both inputs
+/// converted first (scx: `nurbs_twin`; the pin: `turn_to_nurbs`): each side reports the
+/// conversion of both inputs, every face exact, and the union's volume is the one built from
+/// the analytic inputs.
+#[test]
+fn the_nurbs_switch_converts_the_final_operations_inputs_on_both_kernels() {
+    let off = case("sphere_box_fillet", &[("blend", text("none"))]);
+    let on = case(
+        "sphere_box_fillet",
+        &[("blend", text("none")), ("nurbs", text("on"))],
+    );
+    let pin = on.pin.nurbs.as_ref().unwrap();
+    assert_eq!((pin.node, pin.inputs.len()), (2, 2), "{pin:?}");
+    assert!(pin.exact(), "{pin:?}");
+    let scx = on.scx.modes[0].nurbs.as_ref().unwrap();
+    assert_eq!((scx.node, scx.inputs.len()), (2, 2), "{scx:?}");
+    assert!(scx.exact(), "{scx:?}");
+    assert!(off.pin.nurbs.is_none() && off.scx.modes[0].nurbs.is_none());
+    let pin_volume = |s: &SideBySide| s.pin.volume.clone().unwrap().unwrap();
+    let scx_volume = |s: &SideBySide| s.scx.modes[0].volume.unwrap().0;
+    let v = pin_volume(&off);
+    assert!(
+        (pin_volume(&on) - v).abs() <= 1e-6 * v,
+        "pin {} vs {v}",
+        pin_volume(&on)
+    );
+    assert!(
+        (scx_volume(&on) - v).abs() <= 1e-6 * v,
+        "scx {} vs {v}",
+        scx_volume(&on)
+    );
+    let j = on.json(false);
+    for side in ["scx", "pin"] {
+        assert!(j.get(side).and_then(|s| s.get("nurbs")).is_some(), "{side}");
+    }
+}
+
+/// PF5895: `fillet_top` picks the box's four top edges by plane on the pin as on scx.
+#[test]
+fn fillet_top_is_picked_by_plane_on_the_pin() {
+    let s = case(
+        "sphere_box_fillet",
+        &[("blend", text("none")), ("fillet_top", text("on"))],
+    );
+    assert!(s.pin.not_made.is_none(), "{}", s.json(false).line());
+    assert!(
+        s.scx.modes[0].not_made.is_none(),
+        "{}",
+        s.json(false).line()
+    );
 }

@@ -249,6 +249,14 @@ pub enum PathSweepCause {
     /// A folding face of a marked sweep's cut could not be shrunk to its trim curves: its uv
     /// extent is not found, or its surface does not restrict to it.
     Shrink(FaceId),
+    /// A profile oblique to the path carried along a helix (path segment `piece`) on the skin:
+    /// the guard that keeps its sections clear where the path comes back near itself
+    /// (`scx_make::Stretches`, PF2805) has no helix stretch, as the exact sweep's has none
+    /// (PF5848: named, where the helix was once dropped from the path).
+    HelixOblique {
+        /// The helix's index among the path's segments.
+        piece: usize,
+    },
 }
 
 impl Caused for PathSweepCause {
@@ -256,7 +264,7 @@ impl Caused for PathSweepCause {
         match self {
             Self::Path(c) => c.kind(),
             Self::Segments(_) | Self::Folds(_) => ErrorKind::Refused,
-            Self::Segment | Self::Shrink(_) => ErrorKind::Unsupported,
+            Self::Segment | Self::Shrink(_) | Self::HelixOblique { .. } => ErrorKind::Unsupported,
             Self::Station => ErrorKind::Defect,
             Self::Make(e) => e.kind(),
             Self::Boolean(e) => e.kind(),
@@ -279,6 +287,7 @@ impl Caused for PathSweepCause {
             Self::Bend(e) => e.name(),
             Self::Folds(_) => "folds",
             Self::Shrink(_) => "shrink",
+            Self::HelixOblique { .. } => "helix_oblique",
         }
     }
 }
@@ -1369,8 +1378,8 @@ impl<'a> Walk<'a> {
     /// How fast `shape`'s frame spins about the tangent past the rotation-minimising one
     /// ([`scx_make::frame_spin`], charged in [`scx_make::law_lean`]): none but for a
     /// direction `a` kept upright, bounded by the largest `|a . T|` (a line's own, an arc's
-    /// the part of `a` in its plane, which its tangent may reach) and the largest curvature
-    /// (an arc's `1 / rho`). A free-form span's spin is not bounded here: a tilted profile
+    /// the part of `a` in its plane, which its tangent may reach, a helix's its rising tangent's
+    /// reach) and the largest curvature (an arc's `1 / rho`, a helix's `r / (r^2 + c^2)`). A free-form span's spin is not bounded here: a tilted profile
     /// kept upright along one is refused `LawFault::Crossing` at the start (PF5849, t2 zzHE).
     fn spin(&self, shape: &Shape) -> Result<f64, PathSweepCause> {
         let scx_make::Orientation::Direction { along, .. } = shape.orientation else {
@@ -1395,6 +1404,23 @@ impl<'a> Walk<'a> {
                     let rho = (d - k * k.dot(d)).length();
                     most = most.max((a - k * k.dot(a)).length());
                     kappa = kappa.max(1.0 / rho);
+                }
+                // a helix's tangent (r u + c k) / hypot(r, c), u any unit square to k: its
+                // largest `|a . T|` and its curvature r / (r^2 + c^2)
+                PathSeg::Helix {
+                    a: start,
+                    centre,
+                    axis,
+                    rise,
+                    ..
+                } => {
+                    let k = axis.normalized().ok_or(PathSweepCause::Station)?.as_vec();
+                    let d = start - centre;
+                    let rho = (d - k * k.dot(d)).length();
+                    let h = fmath::hypot(rho, rise);
+                    let across = (a - k * k.dot(a)).length();
+                    most = most.max(((rho * across + (rise * k.dot(a)).abs()) / h).min(1.0));
+                    kappa = kappa.max(rho / (h * h));
                 }
                 PathSeg::Bezier(_) => {
                     return Err(
@@ -1486,6 +1512,9 @@ impl<'a> Walk<'a> {
                         let turned = scx_make::Rotation::about(k, part).apply(n_from);
                         let slack = angle(turned, n_to);
                         stretches.arc((centre, k, start, part), n_from, slack, at, i);
+                    }
+                    PathSeg::Helix { .. } => {
+                        return Err(PathSweepCause::HelixOblique { piece: i });
                     }
                     PathSeg::Bezier(b) => {
                         let table = self
@@ -1619,6 +1648,40 @@ impl<'a> Walk<'a> {
             .collect()
     }
 
+    /// The path's helices, each with the fractions where it starts and ends (the joints'),
+    /// its radius and its turn.
+    fn helices(&self) -> Vec<scx_make::HelixSpan> {
+        let ends: Vec<f64> = core::iter::once(0.0)
+            .chain(self.joints())
+            .chain(core::iter::once(1.0))
+            .collect();
+        self.segs
+            .iter()
+            .zip(ends.windows(2))
+            .enumerate()
+            .filter_map(|(piece, (s, w))| {
+                let PathSeg::Helix {
+                    a,
+                    centre,
+                    axis,
+                    angle,
+                    ..
+                } = *s
+                else {
+                    return None;
+                };
+                let k = axis.normalized()?.as_vec();
+                let d = a - centre;
+                Some(scx_make::HelixSpan {
+                    piece,
+                    at: [*w.first()?, *w.get(1)?],
+                    radius: (d - k * k.dot(d)).length(),
+                    angle,
+                })
+            })
+            .collect()
+    }
+
     /// The tangent's turn (radians): arcs in closed form, spans by sampled tangents.
     fn turn(&self) -> f64 {
         self.segs
@@ -1626,6 +1689,27 @@ impl<'a> Walk<'a> {
             .map(|s| match *s {
                 PathSeg::Line { .. } => 0.0,
                 PathSeg::Arc { angle, .. } => angle.abs(),
+                // the tangent runs round a cone, turning r / sqrt(r^2 + c^2) per radian of
+                // the helix's own turn (radius r, rise c per radian)
+                PathSeg::Helix {
+                    a,
+                    centre,
+                    axis,
+                    angle,
+                    rise,
+                } => axis.normalized().map_or_else(
+                    || angle.abs(),
+                    |k| {
+                        let d = a - centre;
+                        let r = (d - k.as_vec() * k.as_vec().dot(d)).length();
+                        let speed = fmath::hypot(r, rise);
+                        if speed > 0.0 {
+                            angle.abs() * r / speed
+                        } else {
+                            0.0
+                        }
+                    },
+                ),
                 PathSeg::Bezier(b) => {
                     let ts: Vec<Vec3> = (0..=TURN_SAMPLES)
                         .filter_map(|i| b.derivative(i as f64 / TURN_SAMPLES as f64))
@@ -1685,7 +1769,11 @@ impl<'a> Walk<'a> {
     /// other rules. The one test of [`Walk::stations`]'s `pin_rule` and of the decision's mark.
     fn pins_stations(&self, laws: &Laws<'_>) -> bool {
         let free_form = self.segs.iter().any(|s| matches!(s, PathSeg::Bezier(_)));
+        // the pin has no helix span (its helix arrives as Bezier spans, whose halving is no
+        // rule for the exact helix): a path holding one takes the turn rule (PF5848)
+        let helix = self.segs.iter().any(|s| matches!(s, PathSeg::Helix { .. }));
         free_form
+            && !helix
             && matches!(laws, Laws::Shaped(shape) if shape.twist == 0.0 && shape.end_scale == 1.0)
     }
 
@@ -1806,6 +1894,12 @@ impl<'a> Walk<'a> {
         };
         at.extend(joints.iter().copied());
         at.sort_by(f64::total_cmp);
+        at.dedup();
+        // each helix covered by its own turns (PF5848, `scx_make::cover_helices`, as
+        // `scx_make`'s skin covers its own): neither rule above reads a coil whose tangent
+        // barely turns, nor its place in a long path
+        at = scx_make::cover_helices(at, &self.helices(), zone)
+            .map_err(|r| PathSweepCause::Make(MakeError::Refused(r)))?;
         at.dedup();
         // An oblique profile's walls crease at a joint where the path's curvature jumps
         // (PF2847, [`creases`]), where its skin is cut: each piece between the cuts then needs

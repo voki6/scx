@@ -140566,3 +140566,44 @@ t2 1218zzHP held round 2's bounded placement. `onto_knots` admits `1e-9` of the 
   1000 mm3, named once at 5 degrees; drafting by the angle named gives the tilted plane back; a second zero names
   nothing).
 - sampled: none. retries: none. slow-downs: none (one atan2 per tilted plane; a pass over the moves).
+## PF5890 as built (12-19, area-setback-refuse-1): an explicit setback corner refuses where it does not set back
+Brett D85 (12-19): an explicit corner style that cannot build refuses; only Auto chooses another corner.
+- `corner::classify` under `CornerChoice::Setback` (blend-wide or a `corner_at` pick) now refuses, by name, every
+  corner of two or more rounds (not chords alone) that `setback_style_takes` does not set back, unless Auto's own
+  route there is already the setback fill (`ViaSetback`) or a set-back closed form: `CornerRoute::SetbackRefused`,
+  raised as `InsertError::Fill { vertex, cause: FillError::Setback { vertex, why } }` (`blend_setback_fill` /
+  `setback_unsupported`), `why: SetbackStyleWhy` = `mixed` (both convexities, `Meet { bend: None }` too),
+  `explicit_turn` (`TurnChoice::Mitre` or `Swept`), `end`, `bridge`. Before: Auto's route, silently.
+- Decided once on the corners as planned, before any pass takes one apart: `insert::corner_styles_checked`
+  (was `rolling_ball_checked`, now both explicit styles) in `blend_metered` right after the plan; the per-pass route
+  match raises the same error.
+- Not refused (the style is not read): corners of one blended edge or of chords/chamfers alone (as the rolling
+  ball's), and joins (`CornerKind::Join`): two rounds running on into each other are no corner to set back, and
+  SolidCraft gives a feature-wide style to every vertex where a new edge ends (`styled_corners`), so a refused join
+  would refuse every tangent chain under Setback. A join of unequal radii is already the setback fill under Auto.
+- Auto unchanged everywhere; Setback on the corners it takes unchanged.
+- RollingBall audit: no silent fallback left. `corner_fill`'s guard refuses (`rolling_ball_shape`); chords-alone and
+  single-edge vertices are not corners of rounds; MitreFirst's second run (Owed::PinRetry, PF2086) changes the turn,
+  never the style.
+- Tests: corner_style `a_mixed_corner_refuses_the_setback_by_name` (stepped block r 2 and r 2/3/4, blend-wide and
+  pick; Auto 12 faces, V 8995.842455 / 8951.069), `an_asked_turn_refuses_the_setback_by_name` (Mitre, Swept; Auto
+  mitre 8 faces, V 7868.790526); tight_on_wall_edge `the_setback_corner_at_a_bridge_is_refused_by_name`; unit
+  `corner::setback_style::the_setback_style_refuses_each_kind_it_does_not_set_back` (the end: two rounds vanishing
+  at one vertex, no plain solid reaches it). Replaced: `a_mixed_corner_keeps_its_two_passes_under_setback`,
+  `an_asked_mitre_turn_stays_a_mitre_under_setback` (they asserted the fallback D85 removes).
+- sampled: none. retries: none. slow-downs: none (one `classify` per styled corner up front, as the rolling ball's
+  check already did; not measured).
+- Fix (t2 1218zzIO): a join Auto cuts on a mitre (`Join(Cliff)` routed `Built(Turn(Mitre))`: both supports bend
+  across the two other edges, the pin's bevel N x 2 corner, #19144) is refused under explicit Setback as
+  `crossed_cliff`; other joins (continuations, the step's cliff, the unequal join Auto sets back) are not. Refusal
+  texts end "; try Auto" (a retry, not a promise). Tests: bevel_split_ends
+  `an_explicit_setback_refuses_the_crossed_cliff` (blend-wide and picked at each crease; Auto 13 faces, V
+  7795.268961387674), cliff `the_step_is_a_cliff_join_this_row_builds` extended as the positive control (Setback
+  both scopes = Auto's body, to the bit); unit table feeds each join its own Auto route.
+- D90 (Brett 12-20, option a): a pick (`BlendOptions::corner_at` entry of Setback or RollingBall) at a vertex whose
+  corner has nothing to style (one blended edge ends there, or chords/chamfers alone) is refused,
+  `InsertError::CornerPick { vertex, why: CornerPickWhy::Inapplicable(style) }` (`blend_corner_pick_inapplicable`,
+  "this corner has nothing to set back / roll; choose Auto"), checked in `corner_picks_checked` from the asks on the body as given, each
+  blend. The blend-wide `corner` leaves such vertices alone (rounded loops keep working); `Auto` picks never refuse.
+  Test: corner_style `a_pick_with_nothing_to_style_is_refused_by_name` (three chords and one round's end at the cube
+  corner; both styles picked refuse; Auto and both blend-wide styles build Auto's body to the bit).

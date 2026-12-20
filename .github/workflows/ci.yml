@@ -414,6 +414,9 @@ jobs:
   # the browser and for Windows, its tests (a case built and meshed for drawing), and the browser
   # build (both binaries trunk bundles, from the crate's directory so its .cargo/config.toml
   # applies). Beside the lab job, on the same runs; in the light lanes whenever `view` says so.
+  # Its default feature `pin` (PF5889) links scx-lab-pin and so the pin: the pin is checked out
+  # (cargo reads its manifests even with the feature off), the browser build links the pin into
+  # its worker, and the build without it (`--no-default-features`) is checked too.
   lab-view:
     needs: gate
     if: ${{ !cancelled() && ((needs.gate.outputs.light != 'true' && (github.ref == 'refs/heads/main' || contains(github.ref, 'lab') || contains(github.head_ref, 'lab'))) || needs.gate.outputs.view == 'true') }}
@@ -421,6 +424,7 @@ jobs:
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 30 }}
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/pin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/scx-lab-view
@@ -446,7 +450,11 @@ jobs:
         run: cargo xtask warm-target prepare --target crates/scx-lab-view/target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
       - run: cargo clippy --manifest-path crates/scx-lab-view/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path crates/scx-lab-view/Cargo.toml
+      # without the pin: the server route, and no pin crate compiled (the build's own list says so)
+      - run: cargo clippy --manifest-path crates/scx-lab-view/Cargo.toml --all-targets --no-default-features -- -D warnings
+      - run: "! cargo tree --manifest-path crates/scx-lab-view/Cargo.toml --no-default-features -e normal --prefix none | grep -E '^(scx-lab-pin|solidcore)'"
       - run: rustup target add wasm32-unknown-unknown && cargo clippy --manifest-path crates/scx-lab-view/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo clippy --manifest-path crates/scx-lab-view/Cargo.toml --target wasm32-unknown-unknown --no-default-features -- -D warnings
       - name: The browser build
         working-directory: crates/scx-lab-view
         run: cargo build --bins --target wasm32-unknown-unknown
@@ -590,7 +598,7 @@ jobs:
       - if: steps.has.outputs.yes == 'true'
         run: cargo clippy --manifest-path crates/scx-pin-record/Cargo.toml --all-targets -- -D warnings
       - if: steps.has.outputs.yes == 'true'
-        run: cargo xtask sync-pin-cases --pin ../sc-wt/scx-pin-6b3886e7c2 --check # the copied test inputs still match the pin
+        run: cargo xtask sync-pin-cases --pin ../sc-wt/scx-pin-64e7045992 --check # the copied test inputs still match the pin
       - name: Seal the build directory
         if: success() && github.ref == 'refs/heads/main' && vars.CI_RUNNER == ''
         run: cargo xtask warm-target seal --target target

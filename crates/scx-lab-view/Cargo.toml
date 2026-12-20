@@ -22,16 +22,30 @@ path = "src/bin/lab-worker.rs"
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = ["pin"]
+# The solidcore side computed in-process (scx-lab-pin's library, which links the pin).
+pin = ["dep:scx-lab-pin"]
+
 [dependencies]
 scx-lab = { path = "../scx-lab" }
 scx-num = { path = "../scx-num" }
 scx-brep = { path = "../scx-brep" }
 scx-surface = { path = "../scx-surface" }
 scx-nurbs = { path = "../scx-nurbs" }
+# A NURBS surface's degrees and knots in the hover details (PF5985).
+scx-nurbs-surface = { path = "../scx-nurbs-surface" }
 scx-curve = { path = "../scx-curve" }
 scx-tess = { path = "../scx-tess" }
 # The pin's body, read from the comparison's record of it (PF5730's JSON `bodies.pin`).
 scx-record = { path = "../scx-record" }
+# The pinned solidcore's side of the comparison, computed here (PF5889, Brett 12-19): the page's
+# worker and the native program run scx-lab-pin's library (PF5730's JSON) in-process, with no
+# server. It links the pin (scx-lab-pin's `.scx-pin` paths), so it is a feature, on by default;
+# `--no-default-features` builds without compiling it (faster builds) and the viewer asks a lab
+# server instead. Cargo still reads the pin's manifests to resolve the lock file, so the
+# `.scx-pin` link must be there either way.
+scx-lab-pin = { path = "../scx-lab-pin", optional = true }
 # The window and its widgets, SolidCraft's versions (layers.txt [lab-external], all MIT OR
 # Apache-2.0): eframe runs the app natively and in the browser, egui draws the panels, wgpu
 # draws the body (through eframe's renderer).
@@ -44,7 +58,7 @@ eframe = { version = "0.37", default-features = false, features = ["wgpu", "defa
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts"] }
 # The page's canvas and address (the deep link), and the start of the app's future.
-web-sys = { version = "0.3", features = ["Document", "Window", "Element", "HtmlCanvasElement", "Location", "History", "Worker", "MessageEvent", "Event", "Response", "console", "DedicatedWorkerGlobalScope", "Performance"] }
+web-sys = { version = "0.3", features = ["Document", "Window", "Element", "HtmlCanvasElement", "Location", "History", "Storage", "Worker", "MessageEvent", "Event", "Response", "console", "DedicatedWorkerGlobalScope", "WorkerGlobalScope", "Performance", "RequestInit"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 

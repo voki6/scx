@@ -1,5 +1,12 @@
 # The cases the lab publishes: built into the viewer (scx-lab-view's build.rs) and handed
 # out, and compared, by the lab server (only these files, at the revision published). One
 # name per line, the file being NAME.rhai beside this list; a case not named here stays local.
+box_sphere_cap
+hole_rim_over_round
 sphere_box_fillet
 two_cylinders
+post_cross_cut_seam
+crossed_bores
+wedge_dimple_notch
+groove_tip_in_sphere
+hole_tangent_wall

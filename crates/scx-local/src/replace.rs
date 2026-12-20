@@ -5980,7 +5980,7 @@ pub(crate) fn faces_alike(
     Ok(None)
 }
 
-const SQUARE: f64 = 1.0e-3;
+pub(crate) const SQUARE: f64 = 1.0e-3;
 
 /// Whether `p` stands off `foot` other than along the unit normal `n` there.
 fn off_normal(p: Point3, foot: Point3, n: scx_num::math::UnitVec3) -> bool {

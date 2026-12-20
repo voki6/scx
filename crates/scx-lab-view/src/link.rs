@@ -1,6 +1,6 @@
 // Written for solidcorex. Apache-2.0.
 //! The deep link: the page's address carries the case, its parameters and the mode
-//! (`#case=sphere_box_fillet&cross=corner&fillet=0.5&mode=sample`), so a view can be shared.
+//! (`#case=sphere_box_fillet&angle=315.0&fillet=0.5&mode=sample`), so a view can be shared.
 //! Natively there is no address: nothing is read or written.
 
 use crate::display::View;
@@ -42,6 +42,48 @@ pub fn fragment(case: &str, point: &Point, mode: Mode, view: View) -> String {
     s.push_str(mode.name());
     s.push_str(&view.fragment());
     s
+}
+
+/// What a link's case name opens in the list of cases this viewer has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opens {
+    /// The link names no case: the viewer's first.
+    First,
+    /// The case at this place in the list.
+    Case(usize),
+    /// A case this viewer does not have, such as someone else's local copy: none is opened
+    /// (never the built-in case it was made from).
+    Missing(String),
+}
+
+/// What the case a link names opens in `list`.
+#[must_use]
+pub fn opens(list: &[crate::Offered], named: Option<&str>) -> Opens {
+    match named {
+        None | Some("") => Opens::First,
+        Some(n) => list
+            .iter()
+            .position(|(c, _)| **c == *n)
+            .map_or_else(|| Opens::Missing(n.to_string()), Opens::Case),
+    }
+}
+
+/// What the viewer says of a linked case it does not have. The name is the link's, so it is
+/// cut to the longest case name and shown only in the characters a case name has.
+#[must_use]
+pub fn missing_text(name: &str) -> String {
+    let shown: String = name
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    format!("{shown} is a local edit, not available here")
 }
 
 /// The display view the page's address names (PF5922).
@@ -91,19 +133,20 @@ pub fn write(case: &str, point: &Point, mode: Mode, view: View) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fragment, parse};
+    use super::{Opens, fragment, missing_text, opens, parse};
+    use crate::Offered;
     use crate::display::{DisplayMode, View};
     use scx_lab::{Mode, Point, Value};
 
     #[test]
     fn a_fragment_reads_back_as_written() {
         let mut p = Point::new();
-        p.insert("cross".into(), Value::Text("corner".into()));
+        p.insert("angle".into(), Value::Num(315.0));
         p.insert("fillet".into(), Value::Num(0.5));
         let f = fragment("sphere_box_fillet", &p, Mode::Sample, View::default());
         assert_eq!(
             f,
-            "#case=sphere_box_fillet&cross=corner&fillet=0.5&mode=sample"
+            "#case=sphere_box_fillet&angle=315.0&fillet=0.5&mode=sample"
         );
         let (case, point, mode) = parse(&f);
         assert_eq!(case.as_deref(), Some("sphere_box_fillet"));
@@ -111,10 +154,21 @@ mod tests {
         assert_eq!(
             point,
             [
-                ("cross".into(), "corner".into()),
+                ("angle".into(), "315.0".into()),
                 ("fillet".into(), "0.5".into())
             ]
         );
+    }
+
+    /// The NURBS switch (PF5895) is a standard parameter, so its link key is `nurbs=on`.
+    #[test]
+    fn the_nurbs_switch_is_in_the_link_as_a_parameter() {
+        let mut p = Point::new();
+        p.insert(scx_lab::case::NURBS.into(), Value::Text("on".into()));
+        let f = fragment("two_cylinders", &p, Mode::Prove, View::default());
+        assert_eq!(f, "#case=two_cylinders&nurbs=on&mode=prove");
+        let (_, point, _) = parse(&f);
+        assert_eq!(point, [("nurbs".into(), "on".into())]);
     }
 
     #[test]
@@ -130,5 +184,49 @@ mod tests {
         assert_eq!(View::of_fragment(&f), v);
         let (_, point, _) = parse(&f);
         assert_eq!(point, [("fillet".into(), "0.5".into())]);
+    }
+
+    fn cases(names: &[&str]) -> Vec<Offered> {
+        names.iter().map(|n| ((*n).into(), "// s".into())).collect()
+    }
+
+    #[test]
+    fn a_link_names_the_case_shown_and_a_copys_name_reads_back() {
+        let f = fragment(
+            "sphere_box_fillet_2",
+            &Point::new(),
+            Mode::Prove,
+            View::default(),
+        );
+        assert_eq!(f, "#case=sphere_box_fillet_2&mode=prove");
+        let (case, point, mode) = parse(&f);
+        assert_eq!(case.as_deref(), Some("sphere_box_fillet_2"));
+        assert!(point.is_empty());
+        assert_eq!(mode.as_deref(), Some("prove"));
+        // a fragment with no case, or an empty one, names none
+        assert_eq!(parse("#mode=prove").0, None);
+        assert_eq!(parse("").0, None);
+    }
+
+    #[test]
+    fn a_link_opens_its_case_and_never_quietly_the_first() {
+        let l = cases(&["a", "a_2", "b"]);
+        assert_eq!(opens(&l, Some("a_2")), Opens::Case(1));
+        assert_eq!(opens(&l, None), Opens::First);
+        assert_eq!(opens(&l, Some("")), Opens::First);
+        // someone else's local copy: said so, not the case it was copied from
+        assert_eq!(opens(&l, Some("a_3")), Opens::Missing("a_3".into()));
+        assert_eq!(opens(&[], Some("a")), Opens::Missing("a".into()));
+    }
+
+    #[test]
+    fn the_message_for_a_missing_case_is_plain_and_the_name_is_made_safe() {
+        assert_eq!(
+            missing_text("sphere_2"),
+            "sphere_2 is a local edit, not available here"
+        );
+        let t = missing_text("a b/<script>");
+        assert!(t.starts_with("a?b??script?"), "{t}");
+        assert!(missing_text(&"x".repeat(500)).len() < 120);
     }
 }

@@ -165,6 +165,23 @@ impl PointPath {
                                 start: a,
                                 angle: -angle,
                             },
+                            // a turn run backwards is the same screw about the reversed axis,
+                            // its rise along that axis the same
+                            PathSeg::Helix {
+                                a,
+                                centre,
+                                axis,
+                                angle,
+                                rise,
+                            } => Piece::Helix {
+                                centre,
+                                axis: (axis * angle.signum())
+                                    .normalized()
+                                    .ok_or(PathCause::Interval)?,
+                                start: a,
+                                angle: angle.abs(),
+                                rise,
+                            },
                             PathSeg::Bezier(_) => return Err(PathCause::Spline),
                         });
                     }
@@ -403,7 +420,7 @@ impl PathPiece {
     pub fn points(&self) -> Vec<Point3> {
         match self {
             Self::Polyline(pts) => pts.clone(),
-            Self::Exact(ps) => seg_points(&ps.iter().filter_map(exact_seg).collect::<Vec<_>>()),
+            Self::Exact(ps) => seg_points(&ps.iter().map(exact_seg).collect::<Vec<_>>()),
             Self::Spline { fit, reversed } => {
                 let mut pts = catmull_rom::samples(fit);
                 if *reversed {
@@ -423,13 +440,9 @@ impl PathPiece {
                 pts.reverse();
                 Self::Polyline(pts)
             }
-            Self::Exact(ps) => Self::Segs(
-                ps.iter()
-                    .rev()
-                    .filter_map(exact_seg)
-                    .map(|s| s.reversed())
-                    .collect(),
-            ),
+            Self::Exact(ps) => {
+                Self::Segs(ps.iter().rev().map(|p| exact_seg(p).reversed()).collect())
+            }
             Self::Spline { fit, reversed } => Self::Spline {
                 fit,
                 reversed: !reversed,
@@ -449,7 +462,7 @@ impl PathPiece {
         let (fit, reversed) = match self {
             Self::Spline { fit, reversed } => (fit, reversed),
             Self::Segs(segs) => return Ok(Some(segs.clone())),
-            Self::Exact(ps) => return Ok(Some(ps.iter().filter_map(exact_seg).collect())),
+            Self::Exact(ps) => return Ok(Some(ps.iter().map(exact_seg).collect())),
             Self::Polyline(_) => return Ok(None),
         };
         let spans = catmull_rom::beziers(fit).ok_or(PathCause::SplineNotFinite)?;
@@ -488,22 +501,35 @@ fn seg_points(segs: &[PathSeg]) -> Vec<Point3> {
     pts
 }
 
-/// A frames piece as a path segment (a helix is not a [`PathSeg`]: `None`).
-fn exact_seg(p: &Piece) -> Option<PathSeg> {
+/// A frames piece as the path segment that is the same curve (PF5848: a helix is a
+/// [`PathSeg::Helix`], never dropped).
+fn exact_seg(p: &Piece) -> PathSeg {
     match *p {
-        Piece::Line { from, to } => Some(PathSeg::Line { a: from, b: to }),
+        Piece::Line { from, to } => PathSeg::Line { a: from, b: to },
         Piece::Arc {
             centre,
             axis,
             start,
             angle,
-        } => Some(PathSeg::Arc {
+        } => PathSeg::Arc {
             a: start,
             centre,
             axis: axis.as_vec(),
             angle,
-        }),
-        Piece::Helix { .. } => None,
+        },
+        Piece::Helix {
+            centre,
+            axis,
+            start,
+            angle,
+            rise,
+        } => PathSeg::Helix {
+            a: start,
+            centre,
+            axis: axis.as_vec(),
+            angle,
+            rise,
+        },
     }
 }
 
@@ -700,10 +726,9 @@ pub fn curve_segs(
         return Err(PathCause::Interval);
     }
     match curve {
-        C::Line(_) | C::Circle(_) => Ok(curve_path(curve, [t0, t1])?
-            .iter()
-            .filter_map(exact_seg)
-            .collect()),
+        C::Line(_) | C::Circle(_) => {
+            Ok(curve_path(curve, [t0, t1])?.iter().map(exact_seg).collect())
+        }
         C::Ellipse(e) => {
             let m = (((t1 - t0) / core::f64::consts::FRAC_PI_2 - 1e-9)
                 .ceil()

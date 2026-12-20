@@ -1,0 +1,59 @@
+points 1
+pin 64e7045992
+
+point bores_only
+  note Two bores, B radius 5.5, no blend.
+  mode sample
+  param blend none
+  param lean 90.0
+  param nurbs off
+  param r 1.0
+  param rb 5.5
+  pin {"area":2902.3829591539375,"edges":21,"faces":9,"outcome":"valid","rank":4,"vertices":14,"volume":4839.747000824584}
+  expect match
+
+point rb4_round1
+  note Bore B radius 4, the meeting curves rounded 1.
+  mode sample
+  param blend round
+  param lean 90.0
+  param nurbs off
+  param r 1.0
+  param rb 4.0
+  pin {"area":2948.3314535955064,"edges":25,"faces":11,"outcome":"valid","rank":4,"vertices":16,"volume":5294.820518872668}
+  expect match
+
+point rb5_5_round1
+  note The default: bore B radius 5.5, the meeting curves rounded 1.
+  mode sample
+  param blend round
+  param lean 90.0
+  param nurbs off
+  param r 1.0
+  param rb 5.5
+  pin {"area":2891.172918438634,"edges":25,"faces":11,"outcome":"valid","rank":4,"vertices":16,"volume":4833.568642321547}
+  expect match
+
+point equal_round0_5
+  note Equal bores (walls tangent at the crossing), rounded 0.5: scx refuses blend_via_setback (built at g1093, a regression); the pin refuses CornerUnsupported.
+  row PF5982
+  mode sample
+  param blend round
+  param lean 90.0
+  param nurbs off
+  param r 0.5
+  param rb 6.0
+  pin {"area":null,"kind":"pin","name":"CornerUnsupported","node":5,"outcome":"CornerUnsupported","rank":0,"volume":null}
+  expect known
+  scx {"area":null,"kind":"unsupported","name":"blend_via_setback","node":5,"outcome":"blend_via_setback","rank":0,"volume":null}
+
+point equal_round1
+  note Equal bores rounded 1: both refuse.
+  mode sample
+  param blend round
+  param lean 90.0
+  param nurbs off
+  param r 1.0
+  param rb 6.0
+  pin {"area":null,"kind":"pin","name":"CornerUnsupported","node":5,"outcome":"CornerUnsupported","rank":0,"volume":null}
+  expect match

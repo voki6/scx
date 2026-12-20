@@ -1374,3 +1374,100 @@ fn the_teeth_of_a_comb_land_together() {
     let flush = moved(&b, &tops, Motion::Offset(mm(-1.0)), 10.0 * width);
     assert_eq!(flush.body.faces().len(), 6);
 }
+
+/// Both ends turn as one. Even where either would cut through the
+/// other if turned first, the distance between the planes stays eight.
+/// Each ruling therefore grows by the reciprocal of the cosine.
+#[test]
+fn both_ends_turn_together_on_every_wall_of_a_bored_plate() {
+    let m = two_holes();
+    let ids = [m.faces.start, m.faces.end];
+    let point = Point3::new(20., 15., 4.);
+    let axis = unit(1., -2., 0.);
+    let turn = |angle| Motion::Rotate { point, axis, angle };
+    let angle = PI / 3.;
+    let v = 8. * (1200. - 18. * PI);
+    let forward = moved(&m.body, &ids, turn(angle), 2. * v);
+    let reversed = mv(&m.body, &[ids[1], ids[0]], turn(angle)).unwrap();
+    assert_eq!(
+        scx_record::encode(&forward.body).unwrap(),
+        scx_record::encode(&reversed.body).unwrap()
+    );
+    for face in m.body.faces().filter(|f| !ids.contains(&f.id())) {
+        assert_eq!(
+            forward.body.face(face.id()).unwrap().surface(),
+            face.surface()
+        );
+    }
+    for id in ids {
+        assert_eq!(forward.changes.faces.kept(id), [id]);
+    }
+    let restored = moved(&forward.body, &ids, turn(-angle), v);
+    for vertex in m.body.vertices() {
+        assert!(
+            restored
+                .body
+                .vertex(vertex.id())
+                .unwrap()
+                .point()
+                .distance(vertex.point())
+                < 1e-8
+        );
+    }
+}
+
+/// The seam is a short line between points with large coordinates.
+/// Take the cylinder's axis for the direction in which it extends.
+#[test]
+fn a_short_seam_follows_both_ends_of_an_oblique_cylinder() {
+    let frame = scx_num::frame::Frame::new(
+        Point3::new(1000., -700., 300.),
+        Vec3::new(1., 2., 3.),
+        Vec3::new(1., 1., -1.),
+    )
+    .unwrap();
+    let m = scx_make::cylinder(&frame, mm(5.), mm(0.2), &mut PlainCx::new().cx(&doc())).unwrap();
+    let faces = [m.faces.bottom, m.faces.top];
+    let angle = -86. * DEG;
+    let turn = Motion::Rotate {
+        point: frame.origin() + frame.z().as_vec() * 0.1,
+        axis: frame.y(),
+        angle,
+    };
+    moved(&m.body, &faces, turn, 5. * PI / scx_num::fmath::cos(angle));
+}
+
+/// After the geometry selects the common turn, a short budget cannot
+/// change how the ends are built. Each record costs one unit.
+#[test]
+fn the_parallel_ends_charge_each_record_once() {
+    use scx_local::{LocalCause, MoveUnsupported};
+    let m = cube();
+    let b = &m.body;
+    let ids = [m.faces.bottom, m.faces.top];
+    let by = Motion::Rotate {
+        point: Point3::new(5., 5., 5.),
+        axis: unit(1., -2., 0.),
+        angle: PI / 3.,
+    };
+    let work = b.vertices().len() as u64 + b.edges().len() as u64 + b.faces().len() as u64;
+    let run = |limit, cancel| {
+        let d = doc();
+        let mut p = PlainCx::new();
+        let mut cx = p.cx(&d);
+        let settings = cx.settings.with_budget(limit);
+        cx.settings = &settings;
+        if cancel {
+            cx.stop.set();
+        }
+        move_faces(b, &ids, by, &mut cx)
+    };
+    assert!(matches!(
+        run(work - 1, false),
+        Err(LocalError::Unsupported(LocalCause::Move(
+            MoveUnsupported::CarryExhausted
+        )))
+    ));
+    assert!(matches!(run(work, true), Err(LocalError::Stopped)));
+    assert_eq!(run(work, false).unwrap().report.work, work);
+}

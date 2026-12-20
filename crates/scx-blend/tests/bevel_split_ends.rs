@@ -195,6 +195,67 @@ fn rounds_follow_a_three_degree_crease_in_both_supports() {
     }
 }
 
+/// The crossed cliff under an explicit setback corner (row `PF5890`, Brett D85; t2 1218zzIO):
+/// the bottom chain of [`rounds_follow_a_three_degree_crease_in_both_supports`] joins at each
+/// crease where both supports bend, so its rounds share no support and Auto cuts them on a
+/// mitre (the pin's bevel N x 2 corner, #19144). No mitre was asked and the setback corner
+/// does not lay one out, so the explicit style refuses by name (`setback_unsupported`,
+/// `crossed_cliff`), blend-wide at either crease and picked at the crease it names; Auto
+/// keeps its truth, 13 faces at the pin's volume.
+#[test]
+fn an_explicit_setback_refuses_the_crossed_cliff() {
+    use scx_blend::{BlendOptions, CornerAt, CornerChoice, FillError, SetbackStyleWhy, blend_with};
+    let (r, deg) = (2.0, 3.0);
+    let body = part(deg);
+    let auto = rounded(&body, deg, r, false).unwrap().done.body;
+    assert_eq!(auto.faces().len(), 13);
+    let pin = 7_795.268_961_387_674;
+    assert!((vol(&auto) - pin).abs() <= 1e-11 * pin);
+    let z = scx_num::fmath::tan(deg.to_radians()) * 4.5;
+    let asks = [BlendAsk {
+        edges: [[20.0 - z, -5.0, z], [20.0, 0.0, 0.0], [20.0 - z, 5.0, z]]
+            .iter()
+            .map(|p| edge_at(&body, *p))
+            .collect(),
+        size: Size::Radius(Length::from_mm(r)),
+        section: Section::Circle,
+    }];
+    let creases = [Point3::new(20.0, -0.5, 0.0), Point3::new(20.0, 0.5, 0.0)];
+    let refused = |opts: &BlendOptions| match with_cx(|cx| blend_with(&body, &asks, opts, cx)) {
+        Err(
+            e @ InsertError::Fill {
+                vertex,
+                cause: FillError::Setback { why, .. },
+            },
+        ) => {
+            assert_eq!(why, SetbackStyleWhy::CrossedCliff, "{e}");
+            assert!(e.to_string().contains("try Auto"), "{e}");
+            body.vertex(vertex).unwrap().point()
+        }
+        other => panic!("{opts:?}: {other:?}"),
+    };
+    let at = refused(&BlendOptions {
+        corner: CornerChoice::Setback,
+        ..BlendOptions::default()
+    });
+    assert!(creases.iter().any(|c| (at - *c).length() < 1e-9), "{at:?}");
+    for c in creases {
+        let v = body
+            .vertices()
+            .find(|v| (v.point() - c).length() < 1e-9)
+            .unwrap()
+            .id();
+        let at = refused(&BlendOptions {
+            corner_at: vec![CornerAt {
+                vertex: v,
+                corner: CornerChoice::Setback,
+            }],
+            ..BlendOptions::default()
+        });
+        assert!((at - c).length() < 1e-9, "{at:?} against {c:?}");
+    }
+}
+
 /// Other bends and radii: each a sound solid at the pin's volume (probed on the same part at
 /// 303f928276, 13 faces each) to 1e-11.
 #[test]

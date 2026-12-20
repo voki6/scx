@@ -3,22 +3,30 @@
 //! build it under Prove or Sample, and look at the shown body (faces coloured by surface
 //! kind, edges drawn, a face or an edge picked by its id and kind) beside the lab's report
 //! (outcome rank, Full-check findings, Owed debts, warnings, unmet expectations), and beside
-//! it the same case built on the pinned solidcore ([`pin`]: scx-lab-pin's JSON, never linked).
+//! it the same case built on the pinned solidcore ([`pin`]: scx-lab-pin's JSON, computed here
+//! with the `pin` feature, else asked of a lab server).
 //!
 //! It runs in the browser (wasm, built with trunk) and natively, on eframe with wgpu, the
 //! window stack SolidCraft uses. Nothing depends on it (layers.txt `[lab]`).
 
+pub mod about;
 pub mod app;
 pub mod camera;
+pub mod clock;
+pub mod copy;
 pub mod display;
 pub mod editor;
 pub mod job;
 pub mod link;
 pub mod pin;
+pub mod points;
 pub mod render;
+pub mod report;
 pub mod scene;
 pub mod sched;
 pub mod server;
+pub mod source;
+pub mod store;
 pub mod wire;
 
 include!(concat!(env!("OUT_DIR"), "/cases.rs"));
@@ -43,8 +51,37 @@ pub fn offered() -> Vec<Offered> {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        cases().iter().map(|&(n, s)| (n.into(), s.into())).collect()
+        // the page's own copies (PF5962) go beside the case each was made from
+        let mut all: Vec<Offered> = CASES.iter().map(|&(n, s)| (n.into(), s.into())).collect();
+        for (name, source) in store::browser_files("rhai") {
+            if all.iter().all(|c| *c.0 != *name) {
+                let at = copy::insert_position(&all, &name);
+                all.insert(at, (name.into(), source.into()));
+            }
+        }
+        all
     }
+}
+
+/// Each case's test points file text, by the case's name (PF5896): the bundled ones
+/// ([`POINTS`]), natively the `.points` files of a cases folder replacing them, or a server's.
+pub type PointsText = std::collections::BTreeMap<String, std::sync::Arc<str>>;
+
+/// The bundled test points, with a cases folder's natively (as [`cases`]).
+#[must_use]
+pub fn bundled_points() -> PointsText {
+    let mut out: PointsText = POINTS
+        .iter()
+        .map(|&(n, t)| (n.to_string(), t.into()))
+        .collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    let own = folder_files("points");
+    #[cfg(target_arch = "wasm32")]
+    let own = store::browser_files("points");
+    for (name, text) in own {
+        out.insert(name, text.into());
+    }
+    out
 }
 
 /// The largest case script read from a cases folder.
@@ -83,6 +120,12 @@ pub fn cases() -> &'static [(&'static str, &'static str)] {
 /// The scripts of the cases folder ([`editor::user_dir`]), if there is one, by name.
 #[cfg(not(target_arch = "wasm32"))]
 fn folder_cases() -> Vec<(String, String)> {
+    folder_files("rhai")
+}
+
+/// The files of the cases folder with extension `ext`, by plain name: at most 1 MiB each.
+#[cfg(not(target_arch = "wasm32"))]
+fn folder_files(ext: &str) -> Vec<(String, String)> {
     let Some(entries) = editor::user_dir().and_then(|d| std::fs::read_dir(d).ok()) else {
         return Vec::new();
     };
@@ -94,8 +137,7 @@ fn folder_cases() -> Vec<(String, String)> {
             .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
             .map(str::to_string);
         let small = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MOST);
-        if let (true, true, Some(name)) =
-            (path.extension().is_some_and(|e| e == "rhai"), small, name)
+        if let (true, true, Some(name)) = (path.extension().is_some_and(|e| e == ext), small, name)
             && let Ok(source) = std::fs::read_to_string(&path)
         {
             out.push((name, source));

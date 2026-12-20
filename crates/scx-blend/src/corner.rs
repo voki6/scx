@@ -420,6 +420,85 @@ pub enum CornerRoute {
     /// ball builds it (rows `PF5508`, Brett D65, D66): refused as
     /// [`FillError::RollingBall`](crate::FillError::RollingBall), naming the vertex and why.
     RollingBallRefused(crate::rolling_corner::RollingBallWhy),
+    /// The setback corner was asked ([`CornerChoice::Setback`]) at a corner of rounds the
+    /// setback fill does not take (row `PF5890`, Brett D85 12-19): refused as
+    /// [`FillError::Setback`](crate::FillError::Setback), naming the vertex and why, never
+    /// built by `Auto`'s route in its place.
+    SetbackRefused(SetbackStyleWhy),
+}
+
+/// Why the setback corner ([`CornerChoice::Setback`]) is not built at a corner of two or
+/// more rounds (row `PF5890`, Brett D85 12-19: an explicit corner style that cannot build
+/// refuses; only [`CornerChoice::Auto`] chooses another corner). Decided from the corner as
+/// planned on the body given, before any pass takes it apart (`classify`); each offers `Auto`
+/// to try instead, which may build the corner another way or refuse it too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SetbackStyleWhy {
+    /// Rounds of both convexities meet: the setback fill of circle rounds bends one way only
+    /// (`PlanarFillRefusal::MixedConvexity`); `Auto` builds them in two passes (row `BL11`).
+    Mixed,
+    /// The turn was asked explicitly ([`TurnChoice::Mitre`] or [`TurnChoice::Swept`]), which
+    /// the setback corner would replace.
+    ExplicitTurn,
+    /// The rounds end at the vertex rather than meet ([`CornerKind::End`]).
+    End,
+    /// A round runs into a corner cylinder tighter than its ball ([`CornerKind::Bridge`]),
+    /// bridged by one patch to the arc's other end, which no setback lays out.
+    Bridge,
+    /// Two rounds join where both supports bend, each across one of the two other edges, so
+    /// the rounds share no support and meet on a mitre (the pin's bevel N x 2 corner, #19144;
+    /// `auto_route`'s crossed cliff): no mitre was asked there, and the setback corner does
+    /// not lay it out.
+    CrossedCliff,
+}
+
+impl SetbackStyleWhy {
+    /// The kind.
+    #[must_use]
+    pub const fn kind(self) -> ErrorKind {
+        match self {
+            Self::Mixed | Self::ExplicitTurn | Self::End | Self::Bridge | Self::CrossedCliff => {
+                ErrorKind::Unsupported
+            }
+        }
+    }
+
+    /// The stable name of the reason.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Mixed => "mixed",
+            Self::ExplicitTurn => "explicit_turn",
+            Self::End => "end",
+            Self::Bridge => "bridge",
+            Self::CrossedCliff => "crossed_cliff",
+        }
+    }
+}
+
+impl fmt::Display for SetbackStyleWhy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Mixed => {
+                "rounds of both convexities meet there, which the setback fill does not bend \
+                 both ways; try Auto"
+            }
+            Self::ExplicitTurn => {
+                "the turn there was asked as a mitre or a swept turn, which the setback corner \
+                 would replace; try Auto"
+            }
+            Self::End => "the rounds end there rather than meet; try Auto",
+            Self::Bridge => {
+                "a round runs into a tighter corner cylinder there, which no setback lays out; \
+                 try Auto"
+            }
+            Self::CrossedCliff => {
+                "the two rounds share no support there and meet on a mitre, which the setback \
+                 corner does not lay out; try Auto"
+            }
+        })
+    }
 }
 
 /// A setback asked along one round.
@@ -476,7 +555,11 @@ pub struct BlendOptions {
     /// there, else [`BlendOptions::corner`]. Each vertex is listed at most once: blend input
     /// with a vertex listed twice is refused before anything is built
     /// ([`crate::InsertError::CornerPick`], [`crate::CornerPickWhy::Twice`]), as is a vertex
-    /// not in the body or where no blended edge ends.
+    /// not in the body or where no blended edge ends. Every entry is a pick, taken as the
+    /// user's: one of the setback's or the rolling ball's corner at a vertex with nothing to
+    /// style (one blended edge ending there, or chords and chamfers alone) is refused
+    /// ([`crate::CornerPickWhy::Inapplicable`], row `PF5890`, Brett D90), where
+    /// [`BlendOptions::corner`] leaves it alone. An `Auto` entry is never refused so.
     pub corner_at: Vec<CornerAt>,
     /// What a convex blend does where its band reaches the foot of a wall standing on a face
     /// it rolls on (row `PF5612`, Brett D69 12-18): one setting for rounds and chamfers of
@@ -533,9 +616,14 @@ pub enum CornerChoice {
     /// smooth patch, tangent to every round and face, fills the hole between them (row
     /// `PF5177`; [`crate::fill`]); a sharp edge entering the corner is set back too and ends
     /// in a cusp at the patch. Setbacks not asked take the corner's default distances
-    /// ([`setbacks`]). Corners of chords and chamfers alone, of rounds of both convexities,
-    /// and an explicitly asked turn ([`TurnChoice::Mitre`], [`TurnChoice::Swept`]) are built
-    /// as under `Auto`.
+    /// ([`setbacks`]). Corners of chords and chamfers alone are built as under `Auto`, and
+    /// so are joins where the rounds run on into each other. Other corners of two or more
+    /// rounds it does not set back are refused by name before anything is built
+    /// ([`crate::FillError::Setback`], `setback_unsupported`; row `PF5890`, Brett D85): rounds
+    /// of both convexities, an explicitly asked turn ([`TurnChoice::Mitre`],
+    /// [`TurnChoice::Swept`]), rounds ending at the vertex, a bridge, a join whose rounds
+    /// share no support and meet on a mitre ([`SetbackStyleWhy`]). Each refusal offers `Auto`
+    /// to try instead.
     Setback,
     /// The corner a ball of the rounds' radius leaves where it rolls through it, built where
     /// the corner's own construction is the ball's (rows `PF5508`, Brett D65, D66 12-18):
@@ -759,6 +847,9 @@ pub(crate) fn all_lines(body: &Brep, blended: &[EdgeId]) -> bool {
 ///   ([`SetbackWhy::SetbackStyle`]) whatever closed form the table names; where the table
 ///   sends it there itself, with its own why. A route the table refuses (the rails crossing,
 ///   a row's) stays refused. The fill builds it or refuses it by name; nothing else is tried.
+///   Any other corner of two or more rounds, not chords alone and not a join, is refused by
+///   name ([`CornerRoute::SetbackRefused`], `setback_refused`; row `PF5890`, Brett D85), never
+///   built by the table's route in its place, unless the table sets it back itself.
 #[must_use]
 pub fn classify(
     body: &Brep,
@@ -771,8 +862,14 @@ pub fn classify(
     match opts.corner_style(corner.vertex()) {
         CornerChoice::Auto => return route,
         CornerChoice::RollingBall => return rolling_ball_route(body, plan, asks, corner, route),
-        CornerChoice::Setback if !setback_style_takes(plan, asks, corner, opts) => return route,
-        CornerChoice::Setback => {}
+        CornerChoice::Setback => {
+            if let Some(why) = setback_refused(plan, asks, corner, opts, &route) {
+                return CornerRoute::SetbackRefused(why);
+            }
+            if !setback_style_takes(plan, asks, corner, opts) {
+                return route;
+            }
+        }
     }
     let event = match route {
         CornerRoute::Built(event) => event,
@@ -782,7 +879,8 @@ pub fn classify(
         | CornerRoute::RailsCross { .. }
         | CornerRoute::TurnRefused(_)
         | CornerRoute::Unsupported { .. }
-        | CornerRoute::RollingBallRefused(_) => return route,
+        | CornerRoute::RollingBallRefused(_)
+        | CornerRoute::SetbackRefused(_) => return route,
     };
     CornerRoute::ViaSetback {
         event,
@@ -864,7 +962,8 @@ fn rolling_ball_route(
         | CornerRoute::RailsCross { .. }
         | CornerRoute::TurnRefused(_)
         | CornerRoute::Unsupported { .. }
-        | CornerRoute::RollingBallRefused(_) => route,
+        | CornerRoute::RollingBallRefused(_)
+        | CornerRoute::SetbackRefused(_) => route,
         // a mitre where no turn is (a cliff crossed by its two sharp edges, row `BL12`)
         CornerRoute::Built(CornerEvent::Turn(TurnKind::Mitre | TurnKind::Apart)) => {
             refused(RollingBallWhy::SharpEdge)
@@ -930,6 +1029,59 @@ fn setback_style_takes(
         CornerKind::Mixed | CornerKind::End(_) | CornerKind::Join(_) | CornerKind::Bridge => false,
     };
     kind && blended.len() >= 2 && !all_chords(plan, asks, blended)
+}
+
+/// Why the setback style refuses `corner` (row `PF5890`, Brett D85 12-19), from the corner
+/// as planned and `Auto`'s `route` there, or `None` where it builds or does not read it. The
+/// style is read at a corner of two or more blended edges, not chords or chamfers alone (as
+/// the rolling ball's, `rolling_ball_route`). There, where [`setback_style_takes`] does not
+/// set it back, the corner is refused by kind ([`SetbackStyleWhy`]), unless `Auto`'s own
+/// route is already the setback fill or a set-back closed form (the setback builds it then).
+/// A join (two rounds running on into each other, [`CornerKind::Join`]) is no corner to set
+/// back: its rounds continue whatever the style, so it is not refused there, unless `Auto`
+/// cuts them on a mitre (the crossed cliff, [`SetbackStyleWhy::CrossedCliff`]).
+fn setback_refused(
+    plan: &Plan,
+    asks: &[BlendAsk],
+    corner: &Corner,
+    opts: &BlendOptions,
+    route: &CornerRoute,
+) -> Option<SetbackStyleWhy> {
+    let blended = corner.blended();
+    if blended.len() < 2 || all_chords(plan, asks, blended) {
+        return None;
+    }
+    setback_refused_kind(corner.kind(), opts.turn_at(blended, corner.vertex()), route)
+}
+
+/// [`setback_refused`] at a corner of two or more rounds, by its kind, the turn asked there
+/// and `Auto`'s `route`.
+fn setback_refused_kind(
+    kind: CornerKind,
+    turn: TurnChoice,
+    route: &CornerRoute,
+) -> Option<SetbackStyleWhy> {
+    let why = match kind {
+        CornerKind::Meet { bend: Some(_) } => return None,
+        // a join's rounds run on into each other whatever the style; but where both supports
+        // bend across the two other edges (the crossed cliff, #19144) `Auto` cuts them on a
+        // mitre, which was not asked
+        CornerKind::Join(_) => {
+            return matches!(route, CornerRoute::Built(CornerEvent::Turn(_)))
+                .then_some(SetbackStyleWhy::CrossedCliff);
+        }
+        CornerKind::Turn => match turn {
+            TurnChoice::Auto | TurnChoice::MitreFirst => return None,
+            TurnChoice::Mitre | TurnChoice::Swept => SetbackStyleWhy::ExplicitTurn,
+        },
+        CornerKind::Meet { bend: None } | CornerKind::Mixed => SetbackStyleWhy::Mixed,
+        CornerKind::End(_) => SetbackStyleWhy::End,
+        CornerKind::Bridge => SetbackStyleWhy::Bridge,
+    };
+    match route {
+        CornerRoute::ViaSetback { .. } | CornerRoute::Built(CornerEvent::Setback) => None,
+        _ => Some(why),
+    }
 }
 
 /// The fixed table of corner routes by kind and input geometry ([`CornerChoice::Auto`], the
@@ -8962,5 +9114,114 @@ mod crossing {
             crossing_refined(rail, plane, 0.0, [[0.5, 1.0]], tol, true),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod setback_style {
+    use super::*;
+
+    /// The setback style's refusals by corner kind (row `PF5890`, Brett D85), read at a corner
+    /// of two or more rounds, with `Auto`'s route a closed form: every kind it does not set
+    /// back is refused by name, the end's among them (two rounds vanishing at one vertex,
+    /// which no plain solid reaches), unless `Auto`'s route is already the setback fill; a
+    /// join only where `Auto` cuts it on a mitre (the crossed cliff).
+    #[test]
+    fn the_setback_style_refuses_each_kind_it_does_not_set_back() {
+        let built = |e| CornerRoute::Built(e);
+        let ball = built(CornerEvent::Ball);
+        let auto = TurnChoice::Auto;
+        let read = |kind, turn, route: &CornerRoute| setback_refused_kind(kind, turn, route);
+        let cases = [
+            (
+                CornerKind::Meet {
+                    bend: Some(Bend::Convex),
+                },
+                auto,
+                None,
+            ),
+            (CornerKind::Turn, auto, None),
+            (CornerKind::Turn, TurnChoice::MitreFirst, None),
+            (
+                CornerKind::Turn,
+                TurnChoice::Mitre,
+                Some(SetbackStyleWhy::ExplicitTurn),
+            ),
+            (
+                CornerKind::Turn,
+                TurnChoice::Swept,
+                Some(SetbackStyleWhy::ExplicitTurn),
+            ),
+            (CornerKind::Mixed, auto, Some(SetbackStyleWhy::Mixed)),
+            (
+                CornerKind::Meet { bend: None },
+                auto,
+                Some(SetbackStyleWhy::Mixed),
+            ),
+            (
+                CornerKind::End(EndKind::Vanishes),
+                auto,
+                Some(SetbackStyleWhy::End),
+            ),
+            (CornerKind::Bridge, auto, Some(SetbackStyleWhy::Bridge)),
+        ];
+        for (kind, turn, why) in cases {
+            assert_eq!(read(kind, turn, &ball), why, "{kind:?} {turn:?}");
+        }
+        // joins by `Auto`'s own route there: a continuation (plain, a cliff, the step) is not
+        // refused, nor the unequal join `Auto` sets back; the crossed cliff `Auto` cuts on a
+        // mitre (#19144) is
+        let mitre = built(CornerEvent::Turn(TurnKind::Mitre));
+        let unequal = CornerRoute::ViaSetback {
+            event: CornerEvent::Join(JoinKind::Unequal),
+            why: SetbackWhy::UnequalSizes,
+            fallback: None,
+        };
+        let joins = [
+            (
+                JoinKind::Plain,
+                built(CornerEvent::Join(JoinKind::Plain)),
+                None,
+            ),
+            (
+                JoinKind::Cliff,
+                built(CornerEvent::Join(JoinKind::Cliff)),
+                None,
+            ),
+            (JoinKind::Unequal, unequal, None),
+            (JoinKind::Cliff, mitre, Some(SetbackStyleWhy::CrossedCliff)),
+        ];
+        for (join, route, why) in joins {
+            assert_eq!(
+                read(CornerKind::Join(join), auto, &route),
+                why,
+                "{join:?} {route:?}"
+            );
+        }
+        // `Auto` sets it back itself: the setback builds it
+        let filled = CornerRoute::ViaSetback {
+            event: CornerEvent::Mixed,
+            why: SetbackWhy::MixedConvexity,
+            fallback: None,
+        };
+        assert_eq!(read(CornerKind::Mixed, auto, &filled), None);
+        assert_eq!(
+            read(
+                CornerKind::End(EndKind::Vanishes),
+                auto,
+                &built(CornerEvent::Setback)
+            ),
+            None
+        );
+        for why in [
+            SetbackStyleWhy::Mixed,
+            SetbackStyleWhy::ExplicitTurn,
+            SetbackStyleWhy::End,
+            SetbackStyleWhy::Bridge,
+            SetbackStyleWhy::CrossedCliff,
+        ] {
+            assert!(why.to_string().ends_with("try Auto"), "{why:?}");
+            assert_eq!(why.kind(), ErrorKind::Unsupported);
+        }
     }
 }

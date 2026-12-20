@@ -25,6 +25,8 @@ scx-mass = { path = "../scx-mass" }
 # The record format pinned bodies are kept in (bytes and text, every bit kept).
 scx-record = { path = "../scx-record" }
 scx-curve = { path = "../scx-curve" }
+# The NURBS twin of a body (`nurbs_twin`): scx's conversion for the NURBS switch (PF5895).
+scx-bodyq = { path = "../scx-bodyq" }
 # The case scripts' interpreter (MIT OR Apache-2.0, layers.txt [lab-external]). No default
 # features: no run-time random hash seed, no clock (`no_time`), no file modules
 # (`no_module`: a script reaches nothing but what the lab registers).

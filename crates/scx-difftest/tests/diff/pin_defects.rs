@@ -4943,17 +4943,6 @@ pub fn e1_point_inversion() -> PinDefect<([f64; 2], f64), E1Ops> {
     }
 }
 
-/// A point within `tol` of one boundary but outside by more than `tol` in the other
-/// coordinate: the pin clamps every coordinate before its containment test and accepts it;
-/// scx refuses it (TV3b). Picked by scx's own unchanged predicates on the raw inputs.
-fn e2_snapped_outside(a: [f64; 4], p: [f64; 2], tol: f64) -> bool {
-    let Some(e) = crate::facade::x::e2(a) else {
-        return false;
-    };
-    let q = crate::facade::x::p2(p);
-    e.is_point_on_boundary(q, tol).0 && !e.contains_point(q, tol)
-}
-
 fn e2_refused(r: &scx_num::Result<scx_num::vector2d::Point2>) -> Result<(), String> {
     match r {
         Err(e)
@@ -4973,32 +4962,23 @@ type E2Tol = Option<(
     (u32, scx_num::Result<scx_num::vector2d::Point2>),
 )>;
 
-/// `bug:point-outside-box-called-inside`.
+/// `bug:point-outside-box-called-inside`. Since #33809 the pin's boundary test asks for the
+/// other coordinate within the side's span, but where the tolerance is as large as the
+/// coordinates (1e20 and up) its inversion still accepts a point its own containment test
+/// refuses, and refuses one inside to tolerance of a box of no width. scx's inversion takes
+/// exactly the points its containment test does.
 pub fn e2_point_tol() -> PinDefect<([f64; 4], [f64; 2], f64), E2Tol> {
     PinDefect {
-        reason: "the pin's inversion clamps a point outside on one axis onto the box when it is on a boundary of the other",
-        applies: Applies::Inputs(|&(a, p, t)| e2_snapped_outside(a, p, t)),
+        reason: "the pin's inversion and its containment test disagree where the tolerance is as large as the coordinates",
+        applies: Applies::Disagreeing,
         check: |_, r| {
             let ((inside, _, _), (_, inv)) = r.as_ref().ok_or("scx takes this extent")?;
-            if *inside {
-                return Err("the point is outside".into());
+            match (inside, inv) {
+                (true, Ok(_)) => Ok(()),
+                (false, _) => e2_refused(inv),
+                (true, Err(e)) => Err(format!("a point inside is refused: {e:?}")),
             }
-            e2_refused(inv)
         },
-    }
-}
-
-type E2Map = Option<scx_num::Result<scx_num::vector2d::Point2>>;
-type E2MapIn = ([f64; 4], [f64; 2], [f64; 4], bool);
-
-/// `bug:point-outside-box-called-inside`.
-pub fn e2_point_map_to_domain() -> PinDefect<E2MapIn, E2Map> {
-    PinDefect {
-        reason: "the pin's inversion clamps a point outside on one axis onto the box when it is on a boundary of the other",
-        applies: Applies::Inputs(|&(a, p, b, _)| {
-            crate::facade::x::e2(b).is_some() && e2_snapped_outside(a, p, scx_num::math::EFF_ZERO)
-        }),
-        check: |_, r| e2_refused(r.as_ref().ok_or("scx takes these extents")?),
     }
 }
 

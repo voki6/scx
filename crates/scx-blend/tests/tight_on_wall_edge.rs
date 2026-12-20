@@ -143,17 +143,10 @@ fn a_rail_end_on_its_wall_s_edge_is_on_the_wall() {
     assert!(vol(&out) < vol(&one));
 }
 
-/// A setback at a bridged tight corner (row PF3149): the kite of
-/// [`a_rail_end_on_its_wall_s_edge_is_on_the_wall`], its two top edges and the upright's arc
-/// rounded 2 as one chain, with a setback of 1 asked along a top edge at its vertex on the
-/// arc. The bridge is one closed-form patch with no corner to set back: the setback is named
-/// and the bridge built as without it (before: the same body, not named; the pin refuses the
-/// blend, `CornerRefused`).
-#[test]
-fn a_setback_at_a_bridged_tight_corner_is_named() {
-    use scx_blend::{BlendOptions, SetBack, blend_with};
-    use scx_brep::Entity;
-    use scx_brep::op::{NotHonoured, WarningKind};
+/// The kite of [`a_rail_end_on_its_wall_s_edge_is_on_the_wall`] with its upright rounded 0.5,
+/// and the one chain of its two top edges and the upright's arc to round 2: the body, the
+/// first top edge, its vertex on the arc (the bridge's), and the ask.
+fn bridged_kite() -> (Brep, EdgeId, scx_brep::VertexId, [BlendAsk; 1]) {
     let doc = Document::default();
     let (l, h) = (40.0_f64, 10.0_f64);
     let t = 22.5_f64.to_radians();
@@ -204,6 +197,21 @@ fn a_setback_at_a_bridged_tight_corner_is_named() {
         ],
         2.0,
     )];
+    (one, top, v, asks)
+}
+
+/// A setback at a bridged tight corner (row PF3149): the kite of
+/// [`a_rail_end_on_its_wall_s_edge_is_on_the_wall`], its two top edges and the upright's arc
+/// rounded 2 as one chain, with a setback of 1 asked along a top edge at its vertex on the
+/// arc. The bridge is one closed-form patch with no corner to set back: the setback is named
+/// and the bridge built as without it (before: the same body, not named; the pin refuses the
+/// blend, `CornerRefused`).
+#[test]
+fn a_setback_at_a_bridged_tight_corner_is_named() {
+    use scx_blend::{BlendOptions, SetBack, blend_with};
+    use scx_brep::Entity;
+    use scx_brep::op::{NotHonoured, WarningKind};
+    let (one, top, v, asks) = bridged_kite();
     let plain = with_cx(|cx| blend(&one, &asks, cx)).unwrap().done.body;
     let opts = BlendOptions {
         setbacks: vec![SetBack {
@@ -238,4 +246,52 @@ fn a_setback_at_a_bridged_tight_corner_is_named() {
         assert_eq!(r.class, Class::Solid);
         assert!(r.list.is_empty(), "{:?}", r.list);
     });
+}
+
+/// The setback corner asked at the bridged tight corner of [`bridged_kite`] (row `PF5890`,
+/// Brett D85): the bridge is one closed-form patch to the arc's other end, which no setback
+/// lays out, so the explicit style refuses by name at the vertex (`setback_unsupported`,
+/// bridge), under the blend's style and a pick alike. Auto builds the bridge.
+#[test]
+fn the_setback_corner_at_a_bridge_is_refused_by_name() {
+    use scx_blend::{
+        BlendOptions, CornerAt, CornerChoice, FillError, InsertError, SetbackStyleWhy, blend_with,
+    };
+    let (one, _, v, asks) = bridged_kite();
+    let whole = BlendOptions {
+        corner: CornerChoice::Setback,
+        ..BlendOptions::default()
+    };
+    let picked = BlendOptions {
+        corner_at: vec![CornerAt {
+            vertex: v,
+            corner: CornerChoice::Setback,
+        }],
+        ..BlendOptions::default()
+    };
+    // the arc's two ends are both the bridge's: blend-wide, either is named
+    let arc_ends = |vertex| {
+        asks[0]
+            .edges
+            .iter()
+            .filter(|&&e| one.edge(e).is_some_and(|x| x.ends().contains(&vertex)))
+            .count()
+            == 2
+    };
+    for (opts, pick) in [(whole, false), (picked, true)] {
+        match with_cx(|cx| blend_with(&one, &asks, &opts, cx)) {
+            Err(InsertError::Fill {
+                vertex,
+                cause: FillError::Setback { why, .. },
+            }) => {
+                assert_eq!(why, SetbackStyleWhy::Bridge, "{opts:?}");
+                assert!(
+                    if pick { vertex == v } else { arc_ends(vertex) },
+                    "{vertex}"
+                );
+            }
+            other => panic!("{opts:?}: {other:?}"),
+        }
+    }
+    with_cx(|cx| blend(&one, &asks, cx)).unwrap();
 }

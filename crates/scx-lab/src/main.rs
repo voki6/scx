@@ -12,6 +12,9 @@
 //!                                                  pin a point a person approved in the viewer
 //! scx-lab compare FILE.pin                         rebuild a pin and compare, one JSON line
 //! scx-lab compare-all [DIR]                        every pin under DIR (baselines/)
+//! scx-lab points check CASE.rhai FILE.points       every test point of a case on scx, judged (PF5896)
+//! scx-lab points adopt CASE.rhai FILE.points       rewrite the points of known failures that now
+//!                                                  match the pin, so the fix is recorded
 //! ```
 //!
 //! `M` is prove, sample or both (both). No clock: a report gives the work charged, the
@@ -152,6 +155,34 @@ fn compare_one(path: &Path) -> (String, bool) {
     }
 }
 
+/// `points check|adopt CASE.rhai FILE.points`: true when every point holds (after an adopt,
+/// when every point holds as it now reads).
+fn points_cmd(rest: &[String]) -> Result<bool, String> {
+    use scx_lab::points::{PointFile, adopt, check, report_line};
+    let usage = "usage: scx-lab points check|adopt CASE.rhai FILE.points";
+    let [sub, case, file] = rest else {
+        return Err(usage.to_string());
+    };
+    let source = std::fs::read_to_string(case).map_err(|e| format!("{case}: {e}"))?;
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let parsed = PointFile::parse(&text).map_err(|e| format!("{file}: {e}"))?;
+    let checked = check(&source, &parsed);
+    for c in &checked {
+        println!("{}", report_line(c));
+    }
+    match sub.as_str() {
+        "check" => Ok(checked.iter().all(|c| c.status.passes())),
+        "adopt" => {
+            let after = adopt(&parsed, &checked);
+            std::fs::write(file, after.to_text()).map_err(|e| format!("{file}: {e}"))?;
+            Ok(checked.iter().all(|c| {
+                c.status.passes() || matches!(c.status, scx_lab::points::Status::Fixed(_))
+            }))
+        }
+        _ => Err(usage.to_string()),
+    }
+}
+
 fn main_() -> Result<bool, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = "usage: scx-lab params|run|sweep|gate|record CASE.rhai [k=v ...] [options] | compare FILE.pin | compare-all [DIR]";
@@ -175,6 +206,7 @@ fn main_() -> Result<bool, String> {
             }
             return Ok(all);
         }
+        "points" => return points_cmd(rest),
         _ => {}
     }
     let (file, rest) = rest.split_first().ok_or(usage)?;

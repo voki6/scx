@@ -198,6 +198,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
+name = "cad-geom"
+version = "0.1.0"
+dependencies = [
+ "cad-mesh",
+ "cad-values",
+ "libm",
+ "serde",
+ "solidcore-numerics",
+]
+
+[[package]]
+name = "cad-mesh"
+version = "0.1.0"
+dependencies = [
+ "cad-values",
+ "serde",
+]
+
+[[package]]
+name = "cad-refusals"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cad-values"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "calloop"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -382,6 +415,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
 ]
 
 [[package]]
@@ -1941,6 +1993,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "read-fonts"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2012,6 +2084,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "robust"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e27ee8bb91ca0adcf0ecb116293afa12d393f9c2b9b9cd54d33e8078fe19839"
 
 [[package]]
 name = "rustc-hash"
@@ -2215,6 +2293,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "scx-import-sc"
+version = "0.1.0"
+dependencies = [
+ "scx-brep",
+ "scx-curve",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
 name = "scx-interchange"
 version = "0.1.0"
 dependencies = [
@@ -2228,6 +2319,7 @@ version = "0.1.0"
 dependencies = [
  "rhai",
  "scx-blend",
+ "scx-bodyq",
  "scx-boolean",
  "scx-brep",
  "scx-check",
@@ -2240,6 +2332,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "scx-lab-pin"
+version = "0.1.0"
+dependencies = [
+ "scx-brep",
+ "scx-check",
+ "scx-import-sc",
+ "scx-lab",
+ "scx-num",
+ "scx-record",
+ "solidcore",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcore-tess",
+]
+
+[[package]]
 name = "scx-lab-view"
 version = "0.1.0"
 dependencies = [
@@ -2248,8 +2356,10 @@ dependencies = [
  "scx-brep",
  "scx-curve",
  "scx-lab",
+ "scx-lab-pin",
  "scx-num",
  "scx-nurbs",
+ "scx-nurbs-surface",
  "scx-record",
  "scx-surface",
  "scx-tess",
@@ -2500,6 +2610,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2600,6 +2723,220 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "solidcore"
+version = "1.0.1"
+dependencies = [
+ "solidcore-blend",
+ "solidcore-deform",
+ "solidcore-develop",
+ "solidcore-faceted",
+ "solidcore-forms",
+ "solidcore-hlr",
+ "solidcore-kernel",
+ "solidcore-local",
+ "solidcore-meshfit",
+ "solidcore-numerics",
+ "solidcore-offset",
+ "solidcore-sweep",
+ "solidcore-threads",
+]
+
+[[package]]
+name = "solidcore-blend"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+ "solidcore-sweep",
+ "solidcore-weld-values",
+]
+
+[[package]]
+name = "solidcore-convert"
+version = "0.1.0"
+dependencies = [
+ "solidcore",
+ "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-deform"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-develop"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-faceted"
+version = "1.0.1"
+dependencies = [
+ "cad-geom",
+ "solidcore-kernel",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcore-failure"
+version = "0.1.0"
+
+[[package]]
+name = "solidcore-forms"
+version = "1.0.1"
+dependencies = [
+ "cad-geom",
+ "cad-values",
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-hlr"
+version = "1.0.1"
+dependencies = [
+ "serde",
+ "solidcore-kernel",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcore-kernel"
+version = "1.0.1"
+dependencies = [
+ "cad-geom",
+ "cad-refusals",
+ "cad-values",
+ "rayon",
+ "serde",
+ "solidcore-failure",
+ "solidcore-nurbs",
+ "solidcore-par",
+ "solidcore-weld-values",
+ "spade",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcore-local"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-meshfit"
+version = "1.0.1"
+dependencies = [
+ "solidcore-faceted",
+ "solidcore-kernel",
+ "spade",
+]
+
+[[package]]
+name = "solidcore-numerics"
+version = "0.1.0"
+
+[[package]]
+name = "solidcore-nurbs"
+version = "0.1.0"
+dependencies = [
+ "cad-geom",
+ "cad-values",
+ "solidcore-numerics",
+ "solidcore-par",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcore-offset"
+version = "1.0.1"
+dependencies = [
+ "solidcore-blend",
+ "solidcore-kernel",
+ "solidcore-sweep",
+]
+
+[[package]]
+name = "solidcore-ops"
+version = "0.1.0"
+dependencies = [
+ "cad-geom",
+ "cad-refusals",
+ "serde",
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-failure",
+ "solidcore-nurbs",
+ "solidcore-record",
+ "solidcore-weld-values",
+]
+
+[[package]]
+name = "solidcore-par"
+version = "0.1.0"
+
+[[package]]
+name = "solidcore-record"
+version = "0.1.0"
+dependencies = [
+ "cad-values",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcore-sweep"
+version = "1.0.1"
+dependencies = [
+ "cad-geom",
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-tess"
+version = "0.1.0"
+dependencies = [
+ "cad-geom",
+ "cad-mesh",
+ "rayon",
+ "serde",
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-par",
+ "solidcore-record",
+ "spade",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcore-threads"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-weld-values"
+version = "0.1.0"
+
+[[package]]
+name = "spade"
+version = "2.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9699399fd9349b00b184f5635b074f9ec93afffef30c853f8c875b32c0f8c7fa"
+dependencies = [
+ "hashbrown 0.16.1",
+ "num-traits",
+ "robust",
+ "smallvec",
 ]
 
 [[package]]

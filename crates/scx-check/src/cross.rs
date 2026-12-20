@@ -2376,8 +2376,12 @@ fn pair<'n, 'b: 'n>(
             if !refused_at_once && (spent(0, ea) || spent(1, eb)) {
                 continue;
             }
-            if !bands.is_empty() && apart_along_axis(sa, sb, ea, eb, reach, &mut ranges) {
-                continue;
+            if !bands.is_empty() {
+                match apart_along_axis([sa, sb], [ea, eb], reach, &mut ranges, budget, stop) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(h) => return halt(h, open, out),
+                }
             }
             // The crease proof where it was not tried before the strips (above).
             if !creased {
@@ -2877,22 +2881,32 @@ fn dropped_at(body: &Brep, bands: &[(EdgeId, [band::Strip; 2])], vertex: VertexI
 /// as a separating direction. The net's hulls are clipped to this ask:
 /// the whole patch may still reach the rim. Only the original domain is
 /// covered by these hulls, not extensions or periodic copies.
+/// Each clipped patch costs one unit and polls the stop before extraction.
 fn apart_along_axis(
-    a: &Surface,
-    b: &Surface,
-    ea: Extent2d,
-    eb: Extent2d,
+    [a, b]: [&Surface; 2],
+    [ea, eb]: [Extent2d; 2],
     reach: f64,
     ranges: &mut BTreeMap<BoxKey, Option<Ivl>>,
-) -> bool {
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<bool, Halt> {
     let (n, c, s, t) = match (a, b) {
         (Surface::Nurbs(n), Surface::Cylinder(c)) => (n, c, ea, eb),
         (Surface::Cylinder(c), Surface::Nurbs(n)) => (n, c, eb, ea),
-        _ => return false,
+        _ => return Ok(false),
     };
     let domain = n.domain();
     if !domain.contains_point(s.min(), 0.) || !domain.contains_point(s.max(), 0.) {
-        return false;
+        return Ok(false);
+    }
+    // Either end of a periodic axis can read the other end. Unless both
+    // are enclosed, leave a piece touching the seam to the intersector.
+    if (n.period(ParamAxis::U).is_some()
+        && ((s.x_min() == domain.x_min()) != (s.x_max() == domain.x_max())))
+        || (n.period(ParamAxis::V).is_some()
+            && ((s.y_min() == domain.y_min()) != (s.y_max() == domain.y_max())))
+    {
+        return Ok(false);
     }
     let f = c.frame();
     let d = f.z().as_vec();
@@ -2911,17 +2925,41 @@ fn apart_along_axis(
         dot(f.origin().to_vec()) + v * zz + r * dot(f.x().as_vec()) + r * dot(f.y().as_vec());
     let margin = (Ivl::from(reach) * zz.sqrt()).hi;
     if !margin.is_finite() || !wall.is_finite() {
-        return false;
+        return Ok(false);
     }
-    // perf: the pair and therefore the projection direction stay fixed as
-    // the same piece of the net meets different pieces of the wall.
-    let range = ranges.entry(box_key(s)).or_insert_with(|| {
-        corner::hulls_over(n, s)?
-            .iter()
-            .map(|h| h.range_along(d))
-            .reduce(Ivl::hull)
-    });
-    range.is_some_and(|p| p.is_finite() && (p - wall).lo.max((wall - p).lo) > margin)
+    // perf: project each hull as it is read, keeping only the range for
+    // this piece when it meets further pieces of the same wall.
+    let key = box_key(s);
+    let range = if let Some(&known) = ranges.get(&key) {
+        known
+    } else {
+        let range = axial_range(n, s, d, budget, stop)?;
+        ranges.insert(key, range);
+        range
+    };
+    Ok(range.is_some_and(|p| p.is_finite() && (p - wall).lo.max((wall - p).lo) > margin))
+}
+
+/// Enclose every clipped patch, or decline the proof if any hull is missing.
+fn axial_range(
+    n: &NurbsSurface<3>,
+    s: Extent2d,
+    d: Vec3,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<Ivl>, Halt> {
+    let mut range: Option<Ivl> = None;
+    for u in corner::spans_in(n, ParamAxis::U, s.x_min(), s.x_max()) {
+        for v in corner::spans_in(n, ParamAxis::V, s.y_min(), s.y_max()) {
+            spend(budget, stop)?;
+            let Some(hull) = corner::hull_on(n, u, v) else {
+                return Ok(None);
+            };
+            let next = hull.range_along(d);
+            range = Some(range.map_or(next, |p| p.hull(next)));
+        }
+    }
+    Ok(range)
 }
 
 /// Whether `a` and `b`, the certified boxes of two surfaces over uv boxes
@@ -6703,40 +6741,72 @@ mod tests {
             ));
             assert!(!boxes_apart(wall.box_over(end), net.box_over(slice), 0.));
             let mut ranges = BTreeMap::new();
-            assert!(apart_along_axis(
-                &net,
-                &wall,
-                slice,
-                end,
-                0.009,
-                &mut ranges
+            let stop = Stop::new();
+            let mut one = Budget::new(1);
+            assert!(matches!(
+                apart_along_axis(
+                    [&net, &wall],
+                    [slice, end],
+                    0.009,
+                    &mut ranges,
+                    &mut one,
+                    &stop
+                ),
+                Err(Halt::Exhausted)
             ));
-            assert!(apart_along_axis(
-                &wall,
-                &net,
-                end,
-                slice,
-                0.009,
-                &mut ranges
+            assert_eq!(one.used(), 2);
+            assert!(ranges.is_empty());
+            let cancelled = Stop::new();
+            cancelled.set();
+            let mut budget = Budget::unlimited();
+            assert!(matches!(
+                apart_along_axis(
+                    [&net, &wall],
+                    [slice, end],
+                    0.009,
+                    &mut ranges,
+                    &mut budget,
+                    &cancelled
+                ),
+                Err(Halt::Cancelled)
             ));
-            assert_eq!(ranges.len(), 1);
-            assert!(!apart_along_axis(
-                &wall,
-                &net,
-                end,
-                slice,
-                0.011,
-                &mut ranges
-            ));
-            assert!(!apart_along_axis(&wall, &net, end, whole, 0., &mut ranges));
-            assert!(!apart_along_axis(
-                &wall,
-                &net,
-                end,
-                bx(0.01, 3.),
-                0.,
-                &mut ranges
-            ));
+            assert_eq!(budget.used(), 0);
+            assert!(ranges.is_empty());
+
+            let mut apart = |a, b, x, y, reach, budget: &mut Budget| {
+                apart_along_axis([a, b], [x, y], reach, &mut ranges, budget, &stop)
+                    .unwrap_or_else(|_| panic!("halt"))
+            };
+            assert!(apart(&net, &wall, slice, end, 0.009, &mut budget));
+            let used = budget.used();
+            assert!(used > 1);
+            assert!(apart(&wall, &net, end, slice, 0.009, &mut budget));
+            assert!(!apart(&wall, &net, end, slice, 0.011, &mut budget));
+            assert_eq!(budget.used(), used);
+            assert!(!apart(&wall, &net, end, whole, 0., &mut budget));
+            assert!(!apart(&wall, &net, end, bx(0.01, 3.), 0., &mut budget));
+
+            let closed = wall
+                .to_nurbs(&whole)
+                .unwrap_or_else(|_| panic!("net"))
+                .with_period(ParamAxis::U)
+                .unwrap_or_else(|_| panic!("period"));
+            let periodic = Surface::Nurbs(Arc::new(closed));
+            for (lo, hi) in [(0., turn / 2.), (turn / 2., turn)] {
+                let piece =
+                    Extent2d::from_bounds(lo, 0.01, hi, 2.).unwrap_or_else(|| panic!("piece"));
+                assert!(matches!(
+                    apart_along_axis(
+                        [&periodic, &wall],
+                        [piece, end],
+                        0.009,
+                        &mut BTreeMap::new(),
+                        &mut Budget::new(0),
+                        &stop
+                    ),
+                    Ok(false)
+                ));
+            }
         }
     }
 

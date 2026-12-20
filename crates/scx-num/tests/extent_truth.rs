@@ -26,7 +26,7 @@ use scx_num::extent1d::{AtSeam, Extent1d, ExtentNd, ExtentPointType, Hull1d};
 use scx_num::extent2d::Extent2d;
 use scx_num::extent3d::{Extent3d, LineHit};
 use scx_num::hash::Rng;
-use scx_num::vector2d::Point2;
+use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
 
 const CASES: usize = 400;
@@ -454,13 +454,18 @@ fn e2_point_queries_match_a_scan_of_the_integer_grid() {
                     (dist * dist - best).abs() <= 1e-9 * (1.0 + best),
                     "{e:?} {kx} {ky}"
                 );
-                // boundary bits: one per side the point is on, even outside the other axis
+                // boundary bits: one per side's line the point is on, even outside the other axis
                 let want = u32::from(kx as f64 == e.x_min())
                     + u32::from(ky as f64 == e.y_min())
                     + u32::from(kx as f64 == e.x_max())
                     + u32::from(ky as f64 == e.y_max());
                 assert_eq!(e.point_boundaries(p, 0.0).count_ones(), want);
-                assert_eq!(e.is_point_on_boundary(p, 0.0).0, want > 0);
+                // on the boundary: on a side's line and within the side's span (#33809)
+                let x_in = (e.x_min()..=e.x_max()).contains(&(kx as f64));
+                let y_in = (e.y_min()..=e.y_max()).contains(&(ky as f64));
+                let on = (y_in && (kx as f64 == e.x_min() || kx as f64 == e.x_max()))
+                    || (x_in && (ky as f64 == e.y_min() || ky as f64 == e.y_max()));
+                assert_eq!(e.is_point_on_boundary(p, 0.0).0, on);
             }
         }
     }
@@ -528,7 +533,7 @@ fn e2_clip_line_stops_on_the_first_boundary_crossing() {
     let mut rng = Rng::new(0x85);
     for _ in 0..CASES {
         let p = pt2(ri(&mut rng, 1, 3), ri(&mut rng, 1, 3));
-        let v = scx_num::vector2d::Vec2::new(
+        let v = Vec2::new(
             [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0][(rng.next_u64() % 7) as usize],
             [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0][(rng.next_u64() % 7) as usize],
         );
@@ -867,4 +872,41 @@ fn e2_inversion_refuses_a_point_outside_on_one_axis_even_when_on_a_boundary_of_a
 fn e1_a_point_interval_has_no_parameter_even_at_its_own_point() {
     let e = Extent1d::point(3.0).unwrap();
     assert_eq!(e.inversion(3.0).parameter, None);
+}
+
+/// #33809: a point on a side's line but past the side's end is not on the boundary, and
+/// `inversion` refuses it; a point on a corner, or within `tol` of a side, is.
+#[test]
+fn a_point_on_a_sides_line_past_the_side_is_not_on_the_boundary() {
+    let e = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap();
+    let tol = 1e-9;
+    for q in [
+        pt2(100.0, 0.0),
+        pt2(-3.0, 1.0),
+        pt2(0.0, 7.0),
+        pt2(1.0, -0.5),
+    ] {
+        assert_eq!(
+            e.is_point_on_boundary(q, tol),
+            (false, Vec2::new(0.0, 0.0)),
+            "{q:?}"
+        );
+        assert!(e.inversion(q, tol).is_err(), "{q:?}");
+    }
+    assert_eq!(
+        e.is_point_on_boundary(pt2(1.0, 0.0), tol),
+        (true, Vec2::new(-1.0, 1.0))
+    );
+    assert_eq!(
+        e.is_point_on_boundary(pt2(0.5, 1.0 + 1e-10), tol),
+        (true, Vec2::new(0.0, -1.0))
+    );
+    assert_eq!(
+        e.is_point_on_boundary(pt2(1.0 + 1e-10, -1e-10), tol),
+        (true, Vec2::new(-1.0, 1.0))
+    );
+    assert_eq!(
+        e.inversion(pt2(0.5, 1.0 + 1e-10), tol).unwrap(),
+        pt2(0.5, 1.0)
+    );
 }

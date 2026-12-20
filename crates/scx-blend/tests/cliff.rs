@@ -21,8 +21,8 @@
 use core::f64::consts::PI;
 
 use scx_blend::{
-    BlendAsk, BlendOptions, Blended, CornerKind, CornerRoute, InsertError, JoinKind, Size, blend,
-    classify, plan,
+    BlendAsk, BlendOptions, Blended, CornerAt, CornerChoice, CornerKind, CornerRoute, InsertError,
+    JoinKind, Size, blend, blend_with, classify, plan,
 };
 use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
@@ -224,6 +224,34 @@ fn the_step_is_a_cliff_join_this_row_builds() {
         classify(&body, &p, &asks, cliffs[0], &BlendOptions::default()),
         CornerRoute::Built(_)
     ));
+    // the step's join runs its rounds on: an explicit setback corner, blend-wide or picked at
+    // the join, is not refused there (row `PF5890`; the crossed cliff Auto mitres is,
+    // `bevel_split_ends`) and builds Auto's body
+    let auto = run(&body, 1.0).unwrap().done.body;
+    let whole = BlendOptions {
+        corner: CornerChoice::Setback,
+        ..BlendOptions::default()
+    };
+    let picked = BlendOptions {
+        corner_at: vec![CornerAt {
+            vertex: cliffs[0].vertex(),
+            corner: CornerChoice::Setback,
+        }],
+        ..BlendOptions::default()
+    };
+    for opts in [whole, picked] {
+        assert_eq!(
+            classify(&body, &p, &asks, cliffs[0], &opts),
+            CornerRoute::Built(scx_blend::CornerEvent::Join(JoinKind::Cliff)),
+            "{opts:?}"
+        );
+        let doc = Document::default();
+        let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
+        let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+        let set = blend_with(&body, &asks, &opts, &mut cx).unwrap().done.body;
+        assert_eq!(set.faces().count(), auto.faces().count(), "{opts:?}");
+        assert_eq!(vol(&set).to_bits(), vol(&auto).to_bits(), "{opts:?}");
+    }
 }
 
 #[test]

@@ -1,0 +1,86 @@
+points 1
+pin 64e7045992
+
+point groove_only
+  note The V-groove in the sphere, no blend.
+  mode sample
+  param blend none
+  param half 45.0
+  param nurbs off
+  param rims both
+  param s 0.3
+  param zA 8.0
+  pin {"area":1267.777789901033,"edges":5,"faces":3,"outcome":"valid","rank":4,"vertices":4,"volume":4163.769340424968}
+  expect match
+
+point chamfer_both
+  note The default: both rims chamfered 0.3, closing in the tips.
+  mode sample
+  param blend chamfer
+  param half 45.0
+  param nurbs off
+  param rims both
+  param s 0.3
+  param zA 8.0
+  pin {"area":1265.911511034469,"edges":11,"faces":6,"outcome":"valid","rank":4,"vertices":7,"volume":4162.7503786195675}
+  expect match
+
+point narrow_chamfer
+  note A narrow groove (10 degree walls), both rims chamfered 0.3.
+  mode sample
+  param blend chamfer
+  param half 10.0
+  param nurbs off
+  param rims both
+  param s 0.3
+  param zA 8.0
+  pin {"area":1280.520051980289,"edges":14,"faces":7,"outcome":"valid","rank":4,"vertices":9,"volume":4182.861763029338}
+  expect match
+
+point round_both
+  note Both rims rounded 0.3.
+  mode sample
+  param blend round
+  param half 45.0
+  param nurbs off
+  param rims both
+  param s 0.3
+  param zA 8.0
+  pin {"area":1267.088510355793,"edges":11,"faces":6,"outcome":"valid","rank":4,"vertices":7,"volume":4163.664083836528}
+  expect match
+
+point chamfer_one
+  note One rim chamfered 0.3.
+  mode sample
+  param blend chamfer
+  param half 45.0
+  param nurbs off
+  param rims one
+  param s 0.3
+  param zA 8.0
+  pin {"area":1265.911511034469,"edges":11,"faces":6,"outcome":"valid","rank":4,"vertices":7,"volume":4162.7503786195675}
+  expect match
+
+point shallow_chamfer
+  note A shallow apex (zA 7), 20 degree walls, chamfered 1.
+  mode sample
+  param blend chamfer
+  param half 20.0
+  param nurbs off
+  param rims both
+  param s 1.0
+  param zA 7.0
+  pin {"area":1283.5267975372792,"edges":14,"faces":7,"outcome":"valid","rank":4,"vertices":9,"volume":4145.505324031113}
+  expect match
+
+point deep_round
+  note A high apex (zA 9), 30 degree walls, rounded 0.1.
+  mode sample
+  param blend round
+  param half 30.0
+  param nurbs off
+  param rims both
+  param s 0.1
+  param zA 9.0
+  pin {"area":1262.9569503895202,"edges":14,"faces":7,"outcome":"valid","rank":4,"vertices":9,"volume":4186.079700517576}
+  expect match

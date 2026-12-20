@@ -213,6 +213,25 @@ pub enum Refusal {
         /// How far the profile reaches towards the axis (mm).
         reach: f64,
     },
+    /// A skin with a helix piece would take more intervals than
+    /// [`crate::MAX_HELIX_SKIN_STATIONS`] (`needed`, the whole skin's) to put a station each
+    /// [`crate::helix_step`] of every helix's turn ([`crate::cover_helices`], PF5848); `piece`
+    /// is the helix asking most. For a point path (`scx_paths::sweep_point_path`), `piece` is
+    /// its segment.
+    HelixStations {
+        /// The path piece.
+        piece: usize,
+        /// The intervals the whole skin would take.
+        needed: usize,
+    },
+    /// A skin's helix piece is too small a part of the path for its stations, each
+    /// [`crate::helix_step`] of its turn, to be told apart in the path's fractions
+    /// ([`crate::cover_helices`], PF5848): a coil after a line ten thousand million times its
+    /// length. For a point path, `piece` is its segment.
+    HelixPrecision {
+        /// The path piece.
+        piece: usize,
+    },
     /// A sweep's line piece is too short for the mitres at its ends: some profile point's
     /// two mitres are not more than the resolution apart along it, so the walls would fold.
     MitresMeet {
@@ -583,6 +602,8 @@ impl MakeError {
             Self::Refused(Refusal::MitreCrossing { .. }) => "mitre_crossing",
             Self::Refused(Refusal::TightArc { .. }) => "tight_arc",
             Self::Refused(Refusal::MitresMeet { .. }) => "mitres_meet",
+            Self::Refused(Refusal::HelixStations { .. }) => "helix_stations",
+            Self::Refused(Refusal::HelixPrecision { .. }) => "helix_precision",
             Self::Refused(Refusal::ShortPiece { .. }) => "short_piece",
             Self::Refused(Refusal::ArcTurn { .. }) => "arc_turn",
             Self::Refused(Refusal::ClosedTurned { .. }) => "closed_turned",
@@ -774,6 +795,14 @@ impl fmt::Display for MakeError {
             }) => write!(
                 f,
                 "path piece {piece}'s arc of radius {radius} mm is too tight: the profile reaches {reach} mm towards its axis"
+            ),
+            Self::Refused(Refusal::HelixStations { piece, needed }) => write!(
+                f,
+                "path piece {piece}'s helix asks a skin of {needed} stations, one each step of its turn, past the most a skin takes"
+            ),
+            Self::Refused(Refusal::HelixPrecision { piece }) => write!(
+                f,
+                "path piece {piece}'s helix is too small a part of the path for its skin stations to be told apart"
             ),
             Self::Refused(Refusal::MitresMeet { piece }) => write!(
                 f,

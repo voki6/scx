@@ -18,13 +18,16 @@ fn the_two_cylinders_declare_their_parameters_and_recipe() {
     let c = load(CASE, &Point::new()).unwrap_or_default();
     assert_eq!(c.name, "two_cylinders");
     let names: Vec<&str> = c.params.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(names, ["rb", "lean", "blend", "size"]);
+    assert_eq!(names, ["rb", "lean", "blend", "size", "nurbs"]);
     assert!(matches!(c.params.get(2).map(|p| &p.range), Some(Range::Choice(o)) if o.len() == 3));
     // Two cylinders, their union and the round (the default blend).
     assert_eq!(c.nodes.len(), 4);
     assert!(matches!(
         c.nodes.last(),
-        Some(Node::Blend { from: (0, 1), .. })
+        Some(Node::Blend {
+            from: scx_lab::case::Edges::Between(0, 1),
+            ..
+        })
     ));
     assert_eq!(c.shown(), Some(3));
     assert_eq!(
@@ -102,20 +105,37 @@ fn a_bad_script_names_its_line_and_a_runaway_one_stops() {
 #[test]
 fn the_sphere_case_crosses_the_seam_where_it_says() {
     let src = include_str!("../cases/sphere_box_fillet.rhai");
-    let at = |cross: &str| {
-        let p: Point = [("cross".to_string(), Value::Text(cross.to_string()))].into();
+    // the old drop-down's positions, as the angle and poles that give them at the default
+    // sizes (w 6, d 4): the box turned by 360 - atan2(k d, w) degrees
+    let turn = |k: f64| 360.0 - scx_num::fmath::atan2(k * 4.0, 6.0).to_degrees();
+    let at = |angle: f64, poles: &str| {
+        let p: Point = [
+            ("angle".to_string(), Value::Num(angle)),
+            ("poles".to_string(), Value::Text(poles.to_string())),
+        ]
+        .into();
         load(src, &p)
     };
-    for cross in ["face_mid", "face_near_corner", "corner", "clear"] {
-        let case = at(cross);
+    for (name, angle, poles) in [
+        ("face_mid", 0.0, "vertical"),
+        ("face_near_corner", turn(0.9), "vertical"),
+        ("corner", turn(1.0), "vertical"),
+        ("clear", 0.0, "horizontal"),
+    ] {
+        let case = at(angle, poles);
         assert!(
             case.as_ref().is_ok_and(|c| c.shown().is_some()),
-            "{cross}: {case:?}"
+            "{name}: {case:?}"
         );
     }
+    // an angle is a number of degrees from 0 to 359
+    assert!(at(360.0, "vertical").is_err());
+    assert!(at(-1.0, "vertical").is_err());
     // At the corner the box is turned so a corner lies on +x, the seam's half-plane: the box
     // frame's x axis is (cos t, sin t, 0) with t = -atan2(d, w).
-    let Ok(case) = at("corner") else { panic!() };
+    let Ok(case) = at(turn(1.0), "vertical") else {
+        panic!()
+    };
     let boxes: Vec<_> = case
         .nodes
         .iter()

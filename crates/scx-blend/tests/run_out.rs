@@ -1237,6 +1237,43 @@ fn rounded(body: &Brep, edges: &[EdgeId], r: f64) -> Result<Blended, InsertError
     )
 }
 
+/// A bottom edge and one of its uprights are rounded together. After a
+/// smaller round on the top rim, round the other upright. Its rail meets
+/// the bottom round in the last half of the boundary bracket on one side.
+/// Reflecting the picks in the midplane must give the same volume.
+#[test]
+fn the_rail_reaches_the_lower_round_inside_its_exit_bracket() {
+    let doc = Document::default();
+    let cube = scx_make::block(&Frame::WORLD, [mm(20.0); 3], &mut PlainCx::new().cx(&doc))
+        .unwrap()
+        .body;
+    let r = 8.01;
+    let build = |x: f64| {
+        let edges = [
+            edge_at(&cube, p(x, 0.0, 10.0)),
+            edge_at(&cube, p(10.0, 0.0, 0.0)),
+        ];
+        let base = rounded(&cube, &edges, r).unwrap().done.body;
+        let rim: Vec<_> = base
+            .edges()
+            .filter(|e| {
+                [e.start(), e.end()]
+                    .iter()
+                    .all(|v| (v.point().z - 20.0).abs() < 1e-6)
+            })
+            .map(scx_brep::Edge::id)
+            .collect();
+        assert_eq!(rim.len(), 5);
+        let top = rounded(&base, &rim, 4.7).unwrap().done.body;
+        let upright = edge_at(&top, p(20.0 - x, 0.0, (r + 15.3) * 0.5));
+        let body = rounded(&top, &[upright], r).unwrap().done.body;
+        crate::sc::b3::full_clean(&body, "upright at the lower round");
+        vol(&body)
+    };
+    let (a, b) = (build(20.0), build(0.0));
+    assert!((a - b).abs() < 1e-7, "{a} {b}");
+}
+
 /// The fit a round passing over the face it ends on is refused with (the pin's
 /// `passes_over_its_end_face`): `limit` less the fit margin, a thousand of the zone, to 1e-9
 /// (the pin asks 1e-6): where the largest ball is at the end face's rim, the rim is the rim

@@ -1,0 +1,52 @@
+points 1
+pin 64e7045992
+
+point unblended
+  note The cube and the sphere in common, no blend: 6 planes and 8 sphere triangles (closed form in tests/ext.rs).
+  mode sample
+  param R 15.0
+  param blend none
+  param nurbs off
+  param s 1.0
+  pin {"area":2301.894935702376,"edges":36,"faces":14,"outcome":"valid","rank":4,"vertices":24,"volume":7900.721557356079}
+  expect match
+
+point arcs_round
+  note The default: the 24 corner arcs rounded 1; each round ends on the sharp cube edges it crosses.
+  mode sample
+  param R 15.0
+  param blend round
+  param nurbs off
+  param s 1.0
+  pin {"area":2290.511554296246,"edges":84,"faces":38,"outcome":"valid","rank":4,"vertices":48,"volume":7895.887371888502}
+  expect match
+
+point arcs_chamfer
+  note The arcs chamfered 1: both build 38 faces and match at the points' tolerance; scx is 0.009 mm3 above the pin (side by side: bodies_differ, a kernel row).
+  mode sample
+  param R 15.0
+  param blend chamfer
+  param nurbs off
+  param s 1.0
+  pin {"area":2245.8745923479,"edges":84,"faces":38,"outcome":"valid","rank":4,"vertices":48,"volume":7838.932004104233}
+  expect match
+
+point small_ball
+  note The sphere smaller (R 14.5): the corner triangles larger, rounded 1.
+  mode sample
+  param R 14.5
+  param blend round
+  param nurbs off
+  param s 1.0
+  pin {"area":2231.1599096663335,"edges":84,"faces":38,"outcome":"valid","rank":4,"vertices":48,"volume":7807.12943292662}
+  expect match
+
+point chamfer_too_big
+  note Chamfer 2: wider than the corners allow; both kernels refuse it (scx names 1.18 mm as the largest that fits).
+  mode sample
+  param R 15.0
+  param blend chamfer
+  param nurbs off
+  param s 2.0
+  pin {"area":null,"kind":"pin","name":"NoRoom","node":3,"outcome":"NoRoom","rank":0,"volume":null}
+  expect match

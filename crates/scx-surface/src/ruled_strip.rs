@@ -30,9 +30,14 @@
 
 use scx_num::vector3d::Vec3;
 
-/// The largest law-extension angle (radians, either way) short of a right angle: at 90 degrees
-/// the strip would stand along the surface's normal, no longer an extension of it.
-pub const ANGLE_LIMIT: f64 = core::f64::consts::FRAC_PI_2 - 1e-6;
+/// The largest law-extension angle (radians, either way): a right angle, where the strip stands
+/// along the surface's normal (a perpendicular extension; pin #31971). An angle past it within
+/// [`ANGLE_ROUNDING`] (a right angle typed in degrees and converted) is taken as the right angle.
+pub const ANGLE_LIMIT: f64 = core::f64::consts::FRAC_PI_2;
+
+/// How far past [`ANGLE_LIMIT`] (radians) an angle is still taken as the right angle: the
+/// rounding of a right angle converted from degrees, with room to spare.
+pub const ANGLE_ROUNDING: f64 = 1e-12;
 
 /// How near its rulings' ends a law strip's far edge passes, in parts of the body's size and the
 /// strip's length together ([`far_tolerance`]).
@@ -68,10 +73,11 @@ pub enum StripError {
 ///
 /// # Errors
 ///
-/// [`StripError::AngleOutOfRange`] for an angle that is not finite or lies past `+-`[`ANGLE_LIMIT`].
+/// [`StripError::AngleOutOfRange`] for an angle that is not finite or lies past `+-`[`ANGLE_LIMIT`]
+/// by more than [`ANGLE_ROUNDING`]; within it, the right angle itself (0 or `pi`).
 pub fn ruling_angle(angle: f64) -> Result<f64, StripError> {
-    if angle.is_finite() && angle.abs() <= ANGLE_LIMIT {
-        Ok(core::f64::consts::FRAC_PI_2 - angle)
+    if angle.is_finite() && angle.abs() <= ANGLE_LIMIT + ANGLE_ROUNDING {
+        Ok(core::f64::consts::FRAC_PI_2 - angle.clamp(-ANGLE_LIMIT, ANGLE_LIMIT))
     } else {
         Err(StripError::AngleOutOfRange)
     }

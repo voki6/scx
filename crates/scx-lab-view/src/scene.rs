@@ -19,6 +19,9 @@ pub struct FaceInfo {
     pub tint: Option<[u8; 3]>,
     /// Whether the failed operation's error names it: drawn in [`NAMED`]'s colour.
     pub named: bool,
+    /// What the details say of it (PF5985: its surface and parameters, area, origin), a line
+    /// each, written when the scene is made ([`crate::about`]).
+    pub about: Vec<String>,
 }
 
 /// An edge as the viewer lists and draws it.
@@ -43,6 +46,20 @@ pub struct EdgeInfo {
     /// Whether the failed operation's error names it: drawn in [`NAMED`]'s colour, over
     /// [`TARGET`]'s.
     pub named: bool,
+    /// What the details say of it (PF5985: its curve and parameters, length, faces, ends), a
+    /// line each ([`crate::about`]).
+    pub about: Vec<String>,
+}
+
+/// A vertex of the body, for hovering and picking (PF5985).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VertexInfo {
+    /// The body's id for it (`V3`).
+    pub id: String,
+    /// Where it is.
+    pub at: [f64; 3],
+    /// What the details say of it (its position and edges), a line each.
+    pub about: Vec<String>,
 }
 
 /// A vertex the failed operation's error names, drawn as a small cross in [`NAMED`]'s
@@ -86,6 +103,8 @@ pub struct Scene {
     pub unmeshed: Vec<String>,
     /// The vertices a failed operation's error names ([`Scene::name`]).
     pub vertices: Vec<VertexMark>,
+    /// Every vertex of the body, for hovering and picking (PF5985).
+    pub verts: Vec<VertexInfo>,
     /// Each corner's parameters and curvatures from its face's exact surface, and each face's
     /// iso lines (PF5922; [`crate::display`]).
     pub bend: crate::display::Bend,
@@ -123,13 +142,14 @@ impl Scene {
             .map_err(|e| format!("mesh spec: {e:?}"))?;
         let (mesh, stats) = display_mesh(body, &spec, &mut Budget::unlimited(), &Stop::new())
             .map_err(|e| format!("display mesh: {e:?}"))?;
-        let faces: Vec<FaceInfo> = body
+        let mut faces: Vec<FaceInfo> = body
             .faces()
             .map(|f| FaceInfo {
                 id: f.id().to_string(),
                 kind: scx_lab::run::surface_kind(f.surface()),
                 tint: None,
                 named: false,
+                about: Vec::new(),
             })
             .collect();
         let face_slot = |i: scx_tess::FaceIndex| {
@@ -150,6 +170,7 @@ impl Scene {
                 differs: false,
                 unresolved: false,
                 named: false,
+                about: Vec::new(),
             })
             .collect();
         for line in mesh.edges() {
@@ -176,6 +197,36 @@ impl Scene {
             normals.push(n.map(|v| [v.x, v.y, v.z]));
             face_of.push(slot);
         }
+        // the details (PF5985), each written once here: a face's area from its drawn
+        // triangles, an edge's length from its curve or its drawn polyline
+        let mut area = vec![0.0_f64; faces.len()];
+        for (t, f) in triangles.iter().zip(&face_of) {
+            let c = t.map(|k| positions.get(k as usize).copied().unwrap_or_default());
+            if let Some(a) = area.get_mut(*f) {
+                *a += norm(cross(sub(c[1], c[0]), sub(c[2], c[0]))) / 2.0;
+            }
+        }
+        for ((info, f), a) in faces.iter_mut().zip(body.faces()).zip(&area) {
+            info.about = crate::about::face_lines(f, *a);
+        }
+        for (info, e) in edges.iter_mut().zip(body.edges()) {
+            let drawn = info.points.windows(2).map(|w| match w {
+                [a, b] => norm(sub(*b, *a)),
+                _ => 0.0,
+            });
+            info.about = crate::about::edge_lines(e, drawn.sum());
+        }
+        let verts = body
+            .vertices()
+            .map(|v| {
+                let p = v.point();
+                VertexInfo {
+                    id: v.id().to_string(),
+                    at: [p.x, p.y, p.z],
+                    about: crate::about::vertex_lines(v),
+                }
+            })
+            .collect();
         let unmeshed = stats
             .unmeshed
             .iter()
@@ -192,6 +243,7 @@ impl Scene {
             edges,
             unmeshed,
             vertices: Vec::new(),
+            verts,
             bend,
             centre,
             radius,
@@ -255,9 +307,8 @@ impl Scene {
                 .extend(part.face_of.iter().map(|f| f + face_base));
             out.faces.extend(part.faces.into_iter().map(|f| FaceInfo {
                 id: format!("{label} {}", f.id),
-                kind: f.kind,
                 tint: tint.or(f.tint),
-                named: f.named,
+                ..f
             }));
             out.edges.extend(part.edges.into_iter().map(|e| EdgeInfo {
                 id: format!("{label} {}", e.id),
@@ -270,11 +321,49 @@ impl Scene {
                     id: format!("{label} {}", v.id),
                     ..v
                 }));
+            out.verts.extend(part.verts.into_iter().map(|v| VertexInfo {
+                id: format!("{label} {}", v.id),
+                ..v
+            }));
         }
         let (centre, radius) = bounds(&out.positions);
         out.centre = centre;
         out.radius = radius;
         out
+    }
+
+    /// Adds to each face's details the case's shapes it came from, by face id (`origins`:
+    /// [`crate::about::origin_lines`]).
+    pub fn origins(&mut self, origins: &std::collections::BTreeMap<String, String>) {
+        for f in &mut self.faces {
+            if let Some(line) = origins.get(&f.id) {
+                f.about.push(line.clone());
+            }
+        }
+    }
+
+    /// The vertex of `verts` nearest `at` on screen within `reach` pixels and not behind the
+    /// body: no nearer face along the ray from `origin` along `dir` (`project` maps a point
+    /// to the screen, `None` behind the eye).
+    pub fn pick_vertex(
+        &self,
+        verts: &[VertexInfo],
+        at: [f64; 2],
+        reach: f64,
+        ray: ([f64; 3], [f64; 3]),
+        project: impl Fn([f64; 3]) -> Option<[f64; 2]>,
+    ) -> Option<usize> {
+        let seen = self.seen_along(ray);
+        let mut best: Option<(usize, f64)> = None;
+        for (i, v) in verts.iter().enumerate() {
+            let Some(p) = project(v.at) else { continue };
+            let (dx, dy) = (p[0] - at[0], p[1] - at[1]);
+            let d = (dx * dx + dy * dy).sqrt();
+            if d <= reach && seen(v.at) && best.is_none_or(|(_, b)| d < b) {
+                best = Some((i, d));
+            }
+        }
+        best.map(|(i, _)| i)
     }
 
     /// The triangle's corners.
@@ -301,20 +390,31 @@ impl Scene {
     }
 
     /// The edge whose drawn polyline passes nearest `at` on screen, within `reach` pixels,
-    /// where `project` maps a point to the screen (`None` behind the eye).
+    /// where `project` maps a point to the screen (`None` behind the eye), and not behind
+    /// the body there: no nearer face along the ray `(origin, dir)` through `at` (PF5985: an
+    /// edge on the far side is not picked through the body).
     pub fn pick_edge(
         &self,
         at: [f64; 2],
         reach: f64,
+        ray: ([f64; 3], [f64; 3]),
         project: impl Fn([f64; 3]) -> Option<[f64; 2]>,
     ) -> Option<usize> {
+        let seen = self.seen_along(ray);
         let mut best: Option<(usize, f64)> = None;
         for (i, e) in self.edges.iter().enumerate() {
             let screen: Vec<Option<[f64; 2]>> = e.points.iter().map(|p| project(*p)).collect();
-            for w in screen.windows(2) {
-                if let [Some(a), Some(b)] = w {
-                    let d = segment_distance(at, *a, *b);
-                    if d <= reach && best.is_none_or(|(_, b)| d < b) {
+            for (w, p) in screen.windows(2).zip(e.points.windows(2)) {
+                if let ([Some(a), Some(b)], [p, q]) = (w, p) {
+                    let (d, t) = segment_nearest(at, *a, *b);
+                    // the point of the segment under the pointer (its screen parameter, near
+                    // enough over a drawn segment's few pixels)
+                    let x = [
+                        p[0] + t * (q[0] - p[0]),
+                        p[1] + t * (q[1] - p[1]),
+                        p[2] + t * (q[2] - p[2]),
+                    ];
+                    if d <= reach && seen(x) && best.is_none_or(|(_, b)| d < b) {
                         best = Some((i, d));
                     }
                 }
@@ -322,10 +422,22 @@ impl Scene {
         }
         best.map(|(i, _)| i)
     }
+
+    /// Whether a point lies no deeper along the ray `(origin, dir)` than the first face it
+    /// meets (any point where it meets none). A point on that face, or on an edge a few
+    /// pixels off it in an inside corner, lies at about its depth (the mesh's chord, the
+    /// pixels' slope): a slack of 3% of the scene's size, far under the depth of what is
+    /// hidden behind a face (the body's thickness there).
+    fn seen_along(&self, (origin, dir): ([f64; 3], [f64; 3])) -> impl Fn([f64; 3]) -> bool {
+        let hit = self.pick_face(origin, dir).map(|(_, s)| s);
+        let dd = dot(dir, dir).max(1e-300);
+        let slack = self.radius * 0.03 / dd.sqrt();
+        move |p| hit.is_none_or(|s| dot(sub(p, origin), dir) / dd <= s + slack)
+    }
 }
 
 /// The centre of the points' box and the radius of the sphere about it holding them.
-fn bounds(points: &[[f64; 3]]) -> ([f64; 3], f64) {
+pub(crate) fn bounds(points: &[[f64; 3]]) -> ([f64; 3], f64) {
     let Some(first) = points.first() else {
         return ([0.0; 3], 1.0);
     };
@@ -397,7 +509,14 @@ fn ray_triangle(o: [f64; 3], d: [f64; 3], [a, b, c]: [[f64; 3]; 3]) -> Option<f6
 }
 
 /// The distance from `p` to the segment `ab`, in the plane.
+#[cfg(test)]
 fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    segment_nearest(p, a, b).0
+}
+
+/// The distance from `p` to the segment `ab`, in the plane, and the parameter along `ab`
+/// (0 at `a`, 1 at `b`) of its nearest point.
+fn segment_nearest(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, f64) {
     let ab = [b[0] - a[0], b[1] - a[1]];
     let ap = [p[0] - a[0], p[1] - a[1]];
     let len2 = ab[0] * ab[0] + ab[1] * ab[1];
@@ -407,7 +526,7 @@ fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
         0.0
     };
     let q = [a[0] + t * ab[0] - p[0], a[1] + t * ab[1] - p[1]];
-    (q[0] * q[0] + q[1] * q[1]).sqrt()
+    ((q[0] * q[0] + q[1] * q[1]).sqrt(), t)
 }
 
 #[cfg(test)]

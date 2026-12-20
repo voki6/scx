@@ -404,6 +404,7 @@ fn the_build_workers_answer_is_the_scene_as_built() {
         kind: "torus",
         tint: Some(scx_lab_view::job::TOOL_TINT),
         named: true,
+        about: vec!["torus".into(), "a\ttabbed \\ line".into()],
     });
     s.edges.push(scx_lab_view::scene::EdgeInfo {
         id: "input e2".into(),
@@ -413,10 +414,16 @@ fn the_build_workers_answer_is_the_scene_as_built() {
         differs: true,
         unresolved: false,
         named: true,
+        about: vec!["circle".into()],
     });
     s.vertices.push(scx_lab_view::scene::VertexMark {
         id: "tool v4".into(),
         at: [-1.5, 0.0, 2.0],
+    });
+    s.verts.push(scx_lab_view::scene::VertexInfo {
+        id: "tool v4".into(),
+        at: [-1.5, 0.0, 2.0],
+        about: vec!["at (-1.5, 0, 2)".into(), "edges: e1, e2".into()],
     });
     s.unmeshed.push("f9 not meshed:\ttab".into());
     s.centre = [1.0, 2.0, 3.0];

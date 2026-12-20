@@ -65,7 +65,11 @@
 //!
 //! The cost is the tangency proofs of the edges between a moved and an unmoved face when one
 //! of the two is curved (none for planes alone), plus the replacement's own work, which
-//! carry lowers.
+//! carry lowers. When all the parallel ends of a straight extrusion turn
+//! together, `ends` carries the body along its rulings for one unit
+//! per vertex, edge and face.
+
+mod ends;
 
 use std::collections::BTreeSet;
 
@@ -178,6 +182,8 @@ pub enum MoveRefusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MoveUnsupported {
+    /// Not enough work remains to carry all records of a straight extrusion.
+    CarryExhausted,
     /// A NURBS or procedural face with no bounded box to offset over.
     NurbsOffset {
         /// The face.
@@ -421,6 +427,15 @@ fn moved_as_given(
     let torn = touches_blend(body, &changed, (&with, rigid), &mut budget, cx)?;
     if !torn.is_empty() {
         return Err(MoveRefusal::TouchesBlend { faces: torn }.into());
+    }
+    // perf: a turn of all parallel ends can carry each shared wall once.
+    if with.len() >= 2 && changed.len() == with.len() && matches!(by, Motion::Rotate { .. }) {
+        cx.stop.check().map_err(|_| LocalError::Stopped)?;
+        let plan = ends::plan(body, &with, cx);
+        cx.stop.check().map_err(|_| LocalError::Stopped)?;
+        if let Some(plan) = plan {
+            return plan.apply(body, cx, &mut budget);
+        }
     }
     // A rigid motion carries the edges and vertices between the faces it moves (LO3s).
     let carry = map.map(|map| Carry { map, faces: moved });
@@ -745,6 +760,7 @@ impl scx_brep::Located for MoveUnsupported {
             | Self::OffsetFit { face }
             | Self::OffsetUnproven { face }
             | Self::SpindleOffset { face } => face.loci(),
+            Self::CarryExhausted => Vec::new(),
             Self::TangencyUndecided { edge } => edge.loci(),
         }
     }

@@ -73,6 +73,7 @@
 //! [`FEW_EDGES`] or fewer every edge is cut, unboxed. For a run with a pole, a
 //! non-analytic neighbour is considered only via its boundary edge: the other rail
 //! must be proved clear of it ([`clears_boundary`]), or the run gives way.
+//! Such an edge is always sent to that test, outside the surface box tree.
 
 // `!(x < bound)` is the test that refutes a NaN too.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -469,6 +470,12 @@ impl Boxes {
         let mut items = Vec::with_capacity(cands.len());
         let mut unboxed = Vec::new();
         for (k, c) in cands.iter().enumerate() {
+            // A non-analytic neighbour is tested against its boundary
+            // curve and edge accuracy, not its surface box.
+            if !c.across.is_analytic() {
+                unboxed.push(k);
+                continue;
+            }
             let across = body.face(c.onto)?;
             let se = across.uv_box().and_then(|b| padded(&b))?;
             match across.surface().box_over(se) {
@@ -2758,6 +2765,33 @@ mod tests {
     use super::*;
     use scx_brep::Document;
     use scx_testkit::bodies::made;
+
+    /// A rail must be proved clear of a NURBS neighbour's boundary even
+    /// if its surface box is far away. Test the box partition directly,
+    /// so the block need not have enough edges to trigger the tree.
+    #[test]
+    fn a_nurbs_neighbour_goes_to_the_boundary_test_unboxed() {
+        let doc = Document::default();
+        let body = made::block(&Frame::WORLD, [Length::from_mm(10.0); 3], &doc)
+            .unwrap()
+            .body;
+        let edge = body.edges().next().unwrap();
+        let mut fins = edge.fins();
+        let cap = fins.next().unwrap().face;
+        let wall = fins.next().unwrap().face;
+        let f = body.face(wall).unwrap();
+        let domain = padded(&padded(&f.uv_box().unwrap()).unwrap()).unwrap();
+        let net = f.surface().to_nurbs(&domain).unwrap();
+        let mut draft = body.edit();
+        draft.face_mut(wall).unwrap().surface = Surface::Nurbs(Arc::new(net));
+        let changed = draft.finish(&doc).map_err(|u| u.cause).unwrap().0;
+        let rim = Rim::of(&changed, cap);
+        let cands = rim.cands.unwrap();
+        let boxes = Boxes::of(&changed, &cands).unwrap();
+        let index = cands.iter().position(|c| c.edge == edge.id()).unwrap();
+        assert_eq!(boxes.unboxed, [index]);
+        assert_eq!(boxes.items.len(), cands.len() - 1);
+    }
 
     /// Row PF1631: a rational quadratic quarter circle of radius 28.5 about the x axis at
     /// x = 18 (a revolved rib's root stored as a spline), copied through a foot at radius 30

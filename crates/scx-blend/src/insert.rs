@@ -2253,37 +2253,38 @@ pub(crate) fn blend_given(
         .map_err(|e| once.error_as_given(e))
 }
 
-/// The rolling ball's corners ([`crate::CornerChoice::RollingBall`], row `PF5508`, Brett D65,
-/// D66; t2 1218zq) decided on the corners of `plan` as planned on `body`, before any pass
-/// takes one apart (the rounds wider than their faces first, the saddle passes, mixed rounds'
-/// two passes): where a corner styled so is refused by [`classify`], the blend is, naming
-/// its vertex and why. A corner it does not refuse is built by its own route, the style kept
-/// at every pass after. Nothing is read where no vertex asks the rolling ball.
+/// The explicit corner styles' corners ([`crate::CornerChoice::RollingBall`], row `PF5508`,
+/// Brett D65, D66; [`crate::CornerChoice::Setback`], row `PF5890`, Brett D85; t2 1218zq)
+/// decided on the corners of `plan` as planned on `body`, before any pass takes one apart
+/// (the rounds wider than their faces first, the saddle passes, mixed rounds' two passes):
+/// where a corner styled so is refused by [`classify`], the blend is, naming its vertex and
+/// why. A corner it does not refuse is built by its own route, the style kept at every pass
+/// after. Nothing is read where no vertex asks a style other than `Auto`.
 ///
 /// # Errors
 ///
-/// [`InsertError::Fill`] with [`FillError::RollingBall`].
-fn rolling_ball_checked(
+/// [`InsertError::Fill`] with [`FillError::RollingBall`] or [`FillError::Setback`].
+fn corner_styles_checked(
     body: &Brep,
     plan: &Plan,
     asks: &[BlendAsk],
     opts: &BlendOptions,
 ) -> Result<(), InsertError> {
-    let rolling = crate::CornerChoice::RollingBall;
-    if opts.corner != rolling && !opts.corner_at.iter().any(|c| c.corner == rolling) {
+    let auto = crate::CornerChoice::Auto;
+    if opts.corner == auto && opts.corner_at.iter().all(|c| c.corner == auto) {
         return Ok(());
     }
     for c in plan.corners() {
         let vertex = c.vertex();
-        if opts.corner_style(vertex) != rolling {
+        if opts.corner_style(vertex) == auto {
             continue;
         }
-        if let CornerRoute::RollingBallRefused(why) = classify(body, plan, asks, c, opts) {
-            return Err(InsertError::Fill {
-                vertex,
-                cause: FillError::RollingBall { vertex, why },
-            });
-        }
+        let cause = match classify(body, plan, asks, c, opts) {
+            CornerRoute::RollingBallRefused(why) => FillError::RollingBall { vertex, why },
+            CornerRoute::SetbackRefused(why) => FillError::Setback { vertex, why },
+            _ => continue,
+        };
+        return Err(InsertError::Fill { vertex, cause });
     }
     Ok(())
 }
@@ -2331,6 +2332,11 @@ pub enum CornerPickWhy {
     NotACorner,
     /// The rolling ball's corner is asked there along with a setback, which it does not read.
     RollingBallSetback,
+    /// The style (the setback's or the rolling ball's) is picked at a vertex whose corner has
+    /// nothing to style: one blended edge ends there, or chords and chamfers alone meet there
+    /// (row `PF5890`, Brett D90 12-20). A pick is a [`BlendOptions::corner_at`] entry; the
+    /// blend's own style ([`BlendOptions::corner`]) leaves such vertices alone.
+    Inapplicable(crate::CornerChoice),
 }
 
 impl CornerPickWhy {
@@ -2341,6 +2347,7 @@ impl CornerPickWhy {
             Self::Twice => "blend_corner_pick_twice",
             Self::NotACorner => "blend_corner_pick_not_a_corner",
             Self::RollingBallSetback => "blend_corner_pick_rolling_ball_setback",
+            Self::Inapplicable(_) => "blend_corner_pick_inapplicable",
         }
     }
 }
@@ -2351,14 +2358,21 @@ impl fmt::Display for CornerPickWhy {
             Self::Twice => "the vertex is picked twice",
             Self::NotACorner => "no blended edge ends there",
             Self::RollingBallSetback => "the rolling ball's corner reads no setback asked there",
+            Self::Inapplicable(crate::CornerChoice::RollingBall) => {
+                "this corner has nothing to roll; choose Auto"
+            }
+            Self::Inapplicable(_) => "this corner has nothing to set back; choose Auto",
         })
     }
 }
 
 /// The corner styles asked per vertex, resolved on the body as given, before it is split or
 /// any edge consumed (row `PF5508`): each vertex in the body, listed once and an end of a
-/// blended edge; and no vertex whose style is the rolling ball's (its own or the blend's)
-/// with a setback asked there.
+/// blended edge; a pick of the setback's or the rolling ball's corner only where two or more
+/// blended edges, not chords and chamfers alone, end (row `PF5890`, Brett D90:
+/// [`CornerPickWhy::Inapplicable`]; the blend's own style leaves the others alone); and no
+/// vertex whose style is the rolling ball's (its own or the blend's) with a setback asked
+/// there.
 ///
 /// # Errors
 ///
@@ -2378,12 +2392,27 @@ fn corner_picks_checked(
         if opts.corner_at.iter().take(k).any(|p| p.vertex == vertex) {
             return refuse(CornerPickWhy::Twice);
         }
-        if !asks
+        // the asks ending at the vertex, each edge once
+        let mut here: Vec<(EdgeId, scx_surface::blend::Section)> = asks
             .iter()
-            .flat_map(|a| &a.edges)
-            .any(|&e| ends_at(e, vertex))
-        {
+            .flat_map(|a| a.edges.iter().map(move |&e| (e, a.section)))
+            .filter(|&(e, _)| ends_at(e, vertex))
+            .collect();
+        here.sort_unstable_by_key(|&(e, _)| e);
+        here.dedup_by_key(|&mut (e, _)| e);
+        if here.is_empty() {
             return refuse(CornerPickWhy::NotACorner);
+        }
+        // a style picked where its corner has nothing to style (row PF5890, Brett D90): one
+        // blended edge ends there, or chords and chamfers alone meet there; the blend's own
+        // style leaves such a vertex alone
+        if pick.corner != crate::CornerChoice::Auto
+            && (here.len() < 2
+                || here
+                    .iter()
+                    .all(|&(_, s)| s == scx_surface::blend::Section::Chord))
+        {
+            return refuse(CornerPickWhy::Inapplicable(pick.corner));
         }
     }
     for s in &opts.setbacks {
@@ -7625,9 +7654,9 @@ fn blend_metered(
         cx.settings.proofs,
     )?;
     let plan = swept_short(body, plan, asks, opts, budget)?;
-    // the rolling ball's corners decided on the corners as planned, before any pass below
-    // takes one apart (row PF5508)
-    rolling_ball_checked(body, &plan, asks, opts)?;
+    // the explicit styles' corners (the rolling ball's, row PF5508; the setback's, row
+    // PF5890) decided on the corners as planned, before any pass below takes one apart
+    corner_styles_checked(body, &plan, asks, opts)?;
     // so is a setback asked at a corner of both convexities, which is not set back (row
     // PF5803)
     mixed_setback_checked(body, &plan, asks, opts)?;
@@ -11728,6 +11757,15 @@ fn refuse_corners(
                     },
                 });
             }
+            CornerRoute::SetbackRefused(why) => {
+                return Err(InsertError::Fill {
+                    vertex: *vertex,
+                    cause: FillError::Setback {
+                        vertex: *vertex,
+                        why: *why,
+                    },
+                });
+            }
             CornerRoute::ViaSetback { .. }
                 if matches!(
                     c.kind(),
@@ -14912,8 +14950,12 @@ impl Insert<'_> {
         // refused once every pair is judged (the pin's `crossing`)
         let mut crossing: Vec<([EdgeId; 2], FaceId, Point3)> = Vec::new();
         let mut sampled: Vec<[usize; 3]> = Vec::new();
-        for &(ca, fa, a) in &faces {
-            for &(cb, _, b) in &faces {
+        // A face has two rails. Each rail has one kept interval and one
+        // run (its chain and edge fix it), independent of the other face.
+        let bounds: Vec<[crate::touch::BandBounds; 2]> =
+            faces.iter().map(|_| Default::default()).collect();
+        for (&(ca, fa, a), a_bounds) in faces.iter().zip(&bounds) {
+            for (&(cb, _, b), b_bounds) in faces.iter().zip(&bounds) {
                 let (Some((_, ends_a)), Some((_, ends_b))) = (edge_of(a.edge()), edge_of(b.edge()))
                 else {
                     continue;
@@ -14964,15 +15006,19 @@ impl Insert<'_> {
                     let ends = [over.min(), over.max()].map(|t| curve.point(t));
                     ((ends[0] - ends[1]).length() > tol).then_some(ends)
                 });
-                for (ia, ra) in a.rails().iter().enumerate() {
-                    for rb in b.rails() {
+                for (ia, (ra, a_bound)) in a.rails().iter().zip(a_bounds).enumerate() {
+                    for (rb, b_bound) in b.rails().iter().zip(b_bounds) {
                         if ra.face() != rb.face() || ra.is_pole() || rb.is_pole() {
                             continue;
                         }
                         // the pin's prune (`band_reach_bound`)
-                        if let Some(wide) = crate::touch::band_width_bound(rb, &run)
-                            && crate::touch::band_clear(ra, rb, &run, wide, apart, margin)
-                        {
+                        if crate::touch::band_clear(
+                            (a_bound, ra),
+                            (b_bound, rb),
+                            &run,
+                            apart,
+                            margin,
+                        ) {
                             continue;
                         }
                         // (PF2286) a straight band's rail: its strip in closed form; a band

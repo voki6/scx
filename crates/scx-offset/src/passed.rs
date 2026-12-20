@@ -14,8 +14,11 @@
 
 use std::collections::BTreeMap;
 
-use scx_brep::{Brep, FaceId};
+use scx_brep::{Brep, EdgeShape, FaceId};
+use scx_curve::Curve;
 use scx_local::{beyond_surface, outward_normal};
+use scx_num::extent3d::Extent3d;
+use scx_num::vector3d::Vec3;
 use scx_surface::Surface;
 
 /// The faces of `body` that share an edge with face `f` (not `f`), the pin's `neighbours`.
@@ -31,6 +34,48 @@ fn neighbours(body: &Brep, f: FaceId) -> Vec<FaceId> {
         }
     }
     out
+}
+
+/// Whether every vertex of the planar face `f`, all of whose edges are lines, is proved
+/// beyond the planar `surface` on `outward`'s side (pin #33473, solidcraft#33411). The face
+/// lies in the convex hull of its vertices and the half-space is convex, so a vertex-by-vertex
+/// proof (each a point box through [`beyond_surface`], with its rounding) holds for the whole
+/// face, where the face's box can reach back past the plane: a chamfer slanted across it.
+fn planar_face_beyond_plane(
+    body: &Brep,
+    f: FaceId,
+    surface: &Surface,
+    at: Vec3,
+    outward: Vec3,
+    tolerance: f64,
+) -> bool {
+    if !matches!(surface, Surface::Plane(_)) {
+        return false;
+    }
+    let Some(face) = body.face(f) else {
+        return false;
+    };
+    if !matches!(face.surface(), Surface::Plane(_)) {
+        return false;
+    }
+    let mut any = false;
+    for u in face.uses() {
+        any = true;
+        let e = u.edge();
+        if !matches!(
+            e.shape(),
+            EdgeShape::Curve {
+                curve: Curve::Line(_),
+                ..
+            }
+        ) {
+            return false;
+        }
+    }
+    any && face.uses().all(|u| {
+        Extent3d::from_point(u.start().point())
+            .is_some_and(|b| beyond_surface(surface, at, outward, &b, tolerance))
+    })
 }
 
 /// The features the move of each face onto its surface in `moved` passes whole (module
@@ -64,6 +109,7 @@ pub(crate) fn passed_features(
                 body.face(f)
                     .and_then(scx_brep::Face::bounding_box)
                     .is_some_and(|b| beyond_surface(surface, at, outward, &b, tolerance))
+                    || planar_face_beyond_plane(body, f, surface, at, outward, tolerance)
             })
         };
         let beside = neighbours(body, *m);

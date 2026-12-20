@@ -124,13 +124,15 @@ xtask
 # interpreter and the viewer's crates stay out of the kernel's lock file and build.
 [lab]
 scx-lab
-scx-lab-view
 # The case lab's solidcore comparison (PF5730): a lab crate that also links the pinned
 # solidcore, to build each case on the pin beside scx. May depend on what a [lab] crate may and on
-# the pinned solidcore; nothing may depend on it; never published. Its own workspace (`exclude`),
-# so scx-lab, its CI job and the browser build never need the pin checkout.
+# the pinned solidcore; nothing may depend on it but the lab's viewer; never published. Its own
+# workspace (`exclude`), so scx-lab and its CI job never need the pin checkout. The viewer is here
+# too (PF5889, Brett 12-19): its default feature `pin` computes the comparison in-process (in the
+# page's worker and the native program) through scx-lab-pin.
 [lab-pin]
 scx-lab-pin
+scx-lab-view
 
 # Crates outside the workspace that a library or tool may depend on, one per line. Empty:
 # the libraries use only the standard library. The pinned solidcore may never be listed

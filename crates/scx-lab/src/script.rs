@@ -17,11 +17,17 @@
 //! - `union(a, b)`, `subtract(a, b)`, `intersect(a, b)`;
 //! - `between(a, b)`: the edges between faces descended from `a` and faces descended from
 //!   `b`, chosen by origin when the blend runs, never by index;
-//! - `round(body, between(a, b), radius)`, `chamfer(body, between(a, b), distance)`;
+//! - `in_plane(a, point, normal)`: the edges of the plane faces descended from `a` that lie
+//!   in the plane through `point` square to `normal` (PF5895: a box's top edges);
+//! - `round(body, edges, radius)`, `chamfer(body, edges, distance)`, the edges `between`
+//!   or `in_plane`;
 //! - `expect(shape, #{check: "clean", faces, edges, vertices})`, `show(shape)`;
 //! - `sweep(name, #{param: [values]})`, `steps(lo, hi, n)`, `gate(#{param: value})`;
 //! - `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sqrt`, `hypot`, `sin_deg`,
 //!   `cos_deg`, `pi()`.
+//!
+//! Every case also has the standard parameter `nurbs` ([`crate::case::NURBS`]), declared by
+//! the lab after the script runs: a script never declares or reads it.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -34,7 +40,9 @@ use rhai::packages::{
 use rhai::{Array, Dynamic, Engine, EvalAltResult, ImmutableString, Map, Position};
 use scx_num::fmath;
 
-use crate::case::{BlendKind, Case, Expect, Node, Op, Param, Place, Point, Range, Sweep, Value};
+use crate::case::{
+    BlendKind, Case, Edges, Expect, NURBS, Node, Op, Param, Place, Point, Range, Sweep, Value,
+};
 
 /// The most operations one script run may take.
 const MAX_OPERATIONS: u64 = 5_000_000;
@@ -47,9 +55,9 @@ pub const MAX_SWEEP_POINTS: usize = 1 << 16;
 #[derive(Debug, Clone, Copy)]
 struct Shape(usize);
 
-/// Two shapes whose descendants' common edges a blend takes.
+/// The edges a blend takes, as a script holds them (`between`, `in_plane`).
 #[derive(Debug, Clone, Copy)]
-struct Joint(usize, usize);
+struct Joint(Edges);
 
 /// Why a script did not declare a case.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -414,7 +422,24 @@ fn engine(state: &Rc<Mutex<State>>) -> Engine {
             Ok(st.push(Node::Boolean { op, a, b }))
         });
     }
-    e.register_fn("between", |a: Shape, b: Shape| Joint(a.0, b.0));
+    e.register_fn("between", |a: Shape, b: Shape| {
+        Joint(Edges::Between(a.0, b.0))
+    });
+    e.register_fn(
+        "in_plane",
+        |of: Shape, point: Array, normal: Array| -> Fallible<Joint> {
+            let point = vec3(&point, "in_plane point")?;
+            let normal = vec3(&normal, "in_plane normal")?;
+            if normal.iter().all(|c| *c == 0.0) {
+                return fail("in_plane: the normal is zero".to_string());
+            }
+            Ok(Joint(Edges::InPlane {
+                of: of.0,
+                point,
+                normal,
+            }))
+        },
+    );
     for (name, kind) in [("round", BlendKind::Round), ("chamfer", BlendKind::Chamfer)] {
         let s = Rc::clone(state);
         e.register_fn(
@@ -422,7 +447,10 @@ fn engine(state: &Rc<Mutex<State>>) -> Engine {
             move |body: Shape, joint: Joint, size: Dynamic| -> Fallible<Shape> {
                 let mut st = s.lock().unwrap_or_else(PoisonError::into_inner);
                 let body = st.known(body)?;
-                let from = (st.known(Shape(joint.0))?, st.known(Shape(joint.1))?);
+                for n in joint.0.shapes() {
+                    st.known(Shape(n))?;
+                }
+                let from = joint.0;
                 let size = finite(num(&size, "blend size")?, "blend size")?;
                 Ok(st.push(Node::Blend {
                     body,
@@ -501,6 +529,16 @@ pub fn load(source: &str, point: &Point) -> Result<Case, ScriptError> {
         .run_ast(&ast)
         .map_err(|e| ScriptError::at(e.unwrap_inner().to_string(), e.position()))?;
     drop(engine);
+    // the standard parameter, last (a script that declares it itself is refused: twice)
+    state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .declare(Param {
+            name: NURBS.to_string(),
+            default: Value::Text("off".to_string()),
+            range: Range::Choice(vec!["off".to_string(), "on".to_string()]),
+        })
+        .map_err(|e| ScriptError::plain(e.to_string()))?;
     let case = Rc::try_unwrap(state)
         .map_err(|_| ScriptError::plain("the script's state is still held".to_string()))?
         .into_inner()

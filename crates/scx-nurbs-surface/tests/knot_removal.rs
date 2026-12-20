@@ -172,6 +172,24 @@ fn split_then_join_round_trips() {
     ));
 }
 
+/// The pin's #33811 `a_join_keeps_both_pieces_when_their_knots_across_differ`: two pieces of
+/// one surface, each with a knot across the joint the other lacks (the first at 0.5, the
+/// second at 0.2). Knot insertion moves neither, so they still meet exactly, and their join is
+/// the surface they were cut from, along either axis.
+#[test]
+fn a_join_keeps_both_pieces_when_their_knots_across_differ() {
+    let s = sample();
+    for (axis, across, t) in [(V, U, 0.3), (U, V, 0.4)] {
+        let (a, b) = s.split(axis, t).unwrap();
+        let a = a.insert_knot(across, 0.5, 1).unwrap();
+        let b = b.insert_knot(across, 0.2, 1).unwrap();
+        let j = a.joined(&b, axis, 1e-9).unwrap();
+        let d = max_dist(&s, &j.surface);
+        assert!(d < 1e-9, "{axis}: the join is {d} off the surface cut");
+        assert!(j.bound <= 1e-9, "{axis}: bound {}", j.bound);
+    }
+}
+
 /// `s` made rational with every weight `1`.
 fn rational(s: &NurbsSurface<3>) -> NurbsSurface<3> {
     let (r, c) = (s.points().nrows(), s.points().ncols());

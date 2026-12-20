@@ -1,0 +1,188 @@
+points 1
+pin 64e7045992
+
+point plate_only
+  note The plate, back wall and hole, no blend: the rim touches the wall's foot.
+  mode sample
+  param a 5.0
+  param blend none
+  param gap 0.0
+  param nurbs off
+  param s 2.0
+  param side_gap 0.0
+  param walls back
+  pin {"area":4957.07963267949,"edges":23,"faces":10,"outcome":"valid","rank":4,"vertices":15,"volume":15607.300918301275}
+  expect match
+
+point chamfer_2
+  note The rim touching the wall, chamfered 2, cut off by the back wall carried down (closed form 15546.538019).
+  mode sample
+  param a 5.0
+  param blend chamfer
+  param gap 0.0
+  param nurbs off
+  param s 2.0
+  param side_gap 0.0
+  param walls back
+  pin {"area":null,"kind":"pin","name":"FaceClosesToPoint","node":5,"outcome":"FaceClosesToPoint","rank":0,"volume":null}
+  expect ahead
+
+point round_2
+  note The rim rounded 2 (closed form 15581.424948).
+  mode sample
+  param a 5.0
+  param blend round
+  param gap 0.0
+  param nurbs off
+  param s 2.0
+  param side_gap 0.0
+  param walls back
+  pin {"area":null,"kind":"pin","name":"FaceClosesToPoint","node":5,"outcome":"FaceClosesToPoint","rank":0,"volume":null}
+  expect ahead
+
+point chamfer_4
+  note The rim chamfered 4 (closed form 15352.727015).
+  mode sample
+  param a 5.0
+  param blend chamfer
+  param gap 0.0
+  param nurbs off
+  param s 4.0
+  param side_gap 0.0
+  param walls back
+  pin {"area":null,"kind":"pin","name":"FaceClosesToPoint","node":5,"outcome":"FaceClosesToPoint","rank":0,"volume":null}
+  expect ahead
+
+point gap1_chamfer_3
+  note The rim 1 clear of the wall, chamfered 3 (closed form 15448.939789).
+  mode sample
+  param a 5.0
+  param blend chamfer
+  param gap 1.0
+  param nurbs off
+  param s 3.0
+  param side_gap 0.0
+  param walls back
+  pin {"area":null,"kind":"pin","name":"TooLarge","node":5,"outcome":"TooLarge","rank":0,"volume":null}
+  expect ahead
+
+point corner_chamfer_2
+  note A side wall too: the hole in the corner touching both walls, chamfered 2, the cut-offs apart (closed form 18556.984554, 14 faces).
+  mode sample
+  param a 5.0
+  param blend chamfer
+  param gap 0.0
+  param nurbs off
+  param s 2.0
+  param side_gap 0.0
+  param walls back+side
+  pin {"area":null,"kind":"pin","name":"FaceClosesToPoint","node":7,"outcome":"FaceClosesToPoint","rank":0,"volume":null}
+  expect ahead
+
+point corner_chamfer_4
+  note In the corner, chamfered 4: the two cut-offs overlap (closed form 18414.228233, 13 faces).
+  mode sample
+  param a 5.0
+  param blend chamfer
+  param gap 0.0
+  param nurbs off
+  param s 4.0
+  param side_gap 0.0
+  param walls back+side
+  pin {"area":null,"kind":"pin","name":"FaceClosesToPoint","node":7,"outcome":"FaceClosesToPoint","rank":0,"volume":null}
+  expect ahead
+
+point corner_side_gap1_chamfer_3
+  note In the corner, the side wall 1 clear, chamfered 3 (closed form 18278.887997).
+  mode sample
+  param a 5.0
+  param blend chamfer
+  param gap 0.0
+  param nurbs off
+  param s 3.0
+  param side_gap 1.0
+  param walls back+side
+  pin {"area":null,"kind":"pin","name":"FaceClosesToPoint","node":7,"outcome":"FaceClosesToPoint","rank":0,"volume":null}
+  expect ahead
+
+point corner_gaps_chamfer_1
+  note In the corner, both walls 0.5 clear, chamfered 1 (closed form 18491.185182).
+  mode sample
+  param a 5.0
+  param blend chamfer
+  param gap 0.5
+  param nurbs off
+  param s 1.0
+  param side_gap 0.5
+  param walls back+side
+  pin {"area":null,"kind":"pin","name":"TooLarge","node":7,"outcome":"TooLarge","rank":0,"volume":null}
+  expect ahead
+
+point three_walls_gaps_round
+  note Walls back and both sides, clear by 1 and 0.5, rounded 2.5 (closed form 21366.776811).
+  mode sample
+  param a 5.0
+  param blend round
+  param gap 1.0
+  param nurbs off
+  param s 2.5
+  param side_gap 0.5
+  param walls back+sides
+  pin {"area":null,"kind":"pin","name":"TooLarge","node":9,"outcome":"TooLarge","rank":0,"volume":null}
+  expect ahead
+
+point three_walls_chamfer_2
+  note Walls back and both sides, the rim touching all three, chamfered 2: both refuse; expected to build (closed form 21567.431089).
+  row PF5983
+  mode sample
+  param a 5.0
+  param blend chamfer
+  param gap 0.0
+  param nurbs off
+  param s 2.0
+  param side_gap 0.0
+  param walls back+sides
+  pin {"area":null,"kind":"pin","name":"FaceClosesToPoint","node":9,"outcome":"FaceClosesToPoint","rank":0,"volume":null}
+  expect known
+  scx {"area":null,"kind":"refused","name":"blend_face_closes_to_point","node":9,"outcome":"blend_face_closes_to_point","rank":0,"volume":null}
+
+point three_walls_round_2
+  note Walls back and both sides, the rim touching all three, rounded 2: both refuse; expected to build (closed form 21588.427301).
+  row PF5983
+  mode sample
+  param a 5.0
+  param blend round
+  param gap 0.0
+  param nurbs off
+  param s 2.0
+  param side_gap 0.0
+  param walls back+sides
+  pin {"area":null,"kind":"pin","name":"FaceClosesToPoint","node":9,"outcome":"FaceClosesToPoint","rank":0,"volume":null}
+  expect known
+  scx {"area":null,"kind":"refused","name":"blend_face_closes_to_point","node":9,"outcome":"blend_face_closes_to_point","rank":0,"volume":null}
+
+point clear_chamfer_0_5
+  note The default: the rim 1 clear of the wall, chamfered 0.5, the blend stopping short of the wall: both build (closed form 15603.243028).
+  mode sample
+  param a 5.0
+  param blend chamfer
+  param gap 1.0
+  param nurbs off
+  param s 0.5
+  param side_gap 0.0
+  param walls back
+  pin {"area":4948.203443405527,"edges":23,"faces":11,"outcome":"valid","rank":4,"vertices":15,"volume":15603.243027790388}
+  expect match
+
+point chamfer_1
+  note The rim touching the wall, chamfered 1 (closed form 15592.314392).
+  mode sample
+  param a 5.0
+  param blend chamfer
+  param gap 0.0
+  param nurbs off
+  param s 1.0
+  param side_gap 0.0
+  param walls back
+  pin {"area":null,"kind":"pin","name":"FaceClosesToPoint","node":5,"outcome":"FaceClosesToPoint","rank":0,"volume":null}
+  expect ahead

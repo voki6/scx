@@ -98,7 +98,7 @@ struct Candidate {
 /// corner is one. A corner whose style is the setback's ([`crate::CornerChoice::Setback`],
 /// row `PF5508`) is none: it is set back and filled in the one pass. One whose style is the
 /// rolling ball's reaches here only where the ball rolls there, the suitcase
-/// (`crate::insert`'s `rolling_ball_checked` refuses the others first).
+/// (`crate::insert`'s `corner_styles_checked` refuses the others first).
 ///
 /// # Errors
 ///

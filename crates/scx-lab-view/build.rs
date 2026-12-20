@@ -36,10 +36,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cases.is_empty() || cases.len() > 64 {
         return Err("published.txt: from 1 to 64 cases".into());
     }
+    // each case's test points (PF5896), where it has a file: NAME.points beside the script
+    let mut points: Vec<(String, PathBuf)> = Vec::new();
+    for (name, _) in &cases {
+        let path = dir.join(format!("{name}.points"));
+        println!("cargo::rerun-if-changed={}", path.display());
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_file() || meta.len() > 1 << 18 {
+                return Err(format!("{name}.points: not a regular file of at most 256 KiB").into());
+            }
+            points.push((name.clone(), fs::canonicalize(&path)?));
+        }
+    }
     let mut out =
         String::from("/// The bundled cases: name and script, as published.txt lists them.\n");
     out.push_str("pub const CASES: &[(&str, &str)] = &[\n");
     for (name, path) in &cases {
+        writeln!(
+            out,
+            "    ({name:?}, include_str!({:?})),",
+            path.display().to_string()
+        )?;
+    }
+    out.push_str("];\n");
+    out.push_str(
+        "/// The bundled test points files: case name and text, for the cases that have one.\n",
+    );
+    out.push_str("pub const POINTS: &[(&str, &str)] = &[\n");
+    for (name, path) in &points {
         writeln!(
             out,
             "    ({name:?}, include_str!({:?})),",

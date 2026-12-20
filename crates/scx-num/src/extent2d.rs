@@ -590,22 +590,27 @@ impl Extent2d {
 
     /// Whether `p` is within `tol` of a boundary, and a vector pointing inward from
     /// the (first) boundary found per coordinate (`IsPoint2dOnBoundary`; upstream
-    /// default `tol = SM_EFF_ZERO`).
+    /// default `tol = SM_EFF_ZERO`). A side counts only where `p`'s other coordinate is
+    /// within `tol` of the side's span (pin #33809): a point on a side's line past the
+    /// side's end is not on the boundary.
     #[must_use]
     pub fn is_point_on_boundary(&self, p: Point2, tol: f64) -> (bool, Vec2) {
+        let within = |v: f64, lo: f64, hi: f64| v >= lo - tol && v <= hi + tol;
+        let x_in = within(p.x, self.min.x, self.max.x);
+        let y_in = within(p.y, self.min.y, self.max.y);
         let mut on = false;
         let (mut du, mut dv) = (0.0, 0.0);
-        if (p.x - self.min.x).abs() <= tol {
+        if y_in && (p.x - self.min.x).abs() <= tol {
             on = true;
             du = 1.0;
-        } else if (p.x - self.max.x).abs() <= tol {
+        } else if y_in && (p.x - self.max.x).abs() <= tol {
             on = true;
             du = -1.0;
         }
-        if (p.y - self.min.y).abs() <= tol {
+        if x_in && (p.y - self.min.y).abs() <= tol {
             on = true;
             dv = 1.0;
-        } else if (p.y - self.max.y).abs() <= tol {
+        } else if x_in && (p.y - self.max.y).abs() <= tol {
             on = true;
             dv = -1.0;
         }

@@ -1,0 +1,140 @@
+points 1
+pin 6b3886e7c2
+
+point face_mid
+  note The default: box square to x, the seam crossing the middle of its +x face (the old cross = face_mid).
+  mode sample
+  param angle 0.0
+  param blend round
+  param d 4.0
+  param fillet 1.0
+  param fillet_top off
+  param nurbs off
+  param poles vertical
+  param rise 3.0
+  param sink 1.0
+  param top_fillet 0.5
+  param w 6.0
+  pin {"area":1320.6980562880838,"edges":36,"faces":13,"outcome":"valid","rank":4,"vertices":25,"volume":4268.327969297904}
+  expect match
+
+point face_near_corner
+  note The seam crossing the +x face 90% of the way to a corner (the old cross = face_near_corner, at the default sizes); the pin refuses the round with NoRoom, scx builds it.
+  mode sample
+  param angle 329.03624346792645
+  param blend round
+  param d 4.0
+  param fillet 1.0
+  param fillet_top off
+  param nurbs off
+  param poles vertical
+  param rise 3.0
+  param sink 1.0
+  param top_fillet 0.5
+  param w 6.0
+  pin {"area":null,"kind":"pin","name":"NoRoom","node":3,"outcome":"NoRoom","rank":0,"volume":null}
+  expect ahead
+
+point corner
+  note The seam running exactly through a vertical corner edge (the old cross = corner, at the default sizes); the pin refuses the round with Status, scx builds it.
+  mode sample
+  param angle 326.30993247402023
+  param blend round
+  param d 4.0
+  param fillet 1.0
+  param fillet_top off
+  param nurbs off
+  param poles vertical
+  param rise 3.0
+  param sink 1.0
+  param top_fillet 0.5
+  param w 6.0
+  pin {"area":null,"kind":"pin","name":"Status","node":3,"outcome":"Status","rank":0,"volume":null}
+  expect ahead
+
+point clear
+  note Poles horizontal: the seam below the junction loop, no pole near the box (the old cross = clear).
+  mode sample
+  param angle 0.0
+  param blend round
+  param d 4.0
+  param fillet 1.0
+  param fillet_top off
+  param nurbs off
+  param poles horizontal
+  param rise 3.0
+  param sink 1.0
+  param top_fillet 0.5
+  param w 6.0
+  pin {"area":1320.698115498088,"edges":33,"faces":12,"outcome":"valid","rank":4,"vertices":24,"volume":4268.327969297904}
+  expect match
+
+point union_only
+  note The union alone, no round: the sphere and the box, a plane and a sphere meeting.
+  mode sample
+  param angle 0.0
+  param blend none
+  param d 4.0
+  param fillet 1.0
+  param fillet_top off
+  param nurbs off
+  param poles vertical
+  param rise 3.0
+  param sink 1.0
+  param top_fillet 0.5
+  param w 6.0
+  pin {"area":1324.626779597456,"edges":16,"faces":6,"outcome":"valid","rank":4,"vertices":12,"volume":4266.075681594872}
+  expect match
+
+point small_square_corner
+  note A square 4 mm box turned so the seam runs through a corner, round 0.5 (the lab's gate point).
+  mode sample
+  param angle 315.0
+  param blend round
+  param d 4.0
+  param fillet 0.5
+  param fillet_top off
+  param nurbs off
+  param poles vertical
+  param rise 3.0
+  param sink 1.0
+  param top_fillet 0.5
+  param w 4.0
+  pin {"area":1306.8971395972137,"edges":29,"faces":13,"outcome":"valid","rank":4,"vertices":18,"volume":4239.461955509205}
+  expect match
+
+point seam_in_turn_round
+  note A 2 mm square box barely out, round 1.5: the seam's joint split lies in a Turn corner's round and scx refuses blend_via_setback; the pin refuses too (TooLarge), the truth builds.
+  row PF5763
+  mode sample
+  param angle 0.0
+  param blend round
+  param d 2.0
+  param fillet 1.5
+  param fillet_top off
+  param nurbs off
+  param poles vertical
+  param rise 0.5
+  param sink 1.0
+  param top_fillet 0.5
+  param w 2.0
+  pin {"area":null,"kind":"pin","name":"TooLarge","node":3,"outcome":"TooLarge","rank":0,"volume":null}
+  expect known
+  scx {"area":null,"kind":"unsupported","name":"blend_via_setback","node":3,"outcome":"blend_via_setback","rank":0,"volume":null}
+
+point face_mid_prove
+  note The default under Prove: every bound proved, the same answer as Sample.
+  mode prove
+  param angle 0.0
+  param blend round
+  param d 4.0
+  param fillet 1.0
+  param fillet_top off
+  param nurbs off
+  param poles vertical
+  param rise 3.0
+  param sink 1.0
+  param top_fillet 0.5
+  param w 6.0
+  pin {"area":1320.6980562880838,"edges":36,"faces":13,"outcome":"valid","rank":4,"vertices":25,"volume":4268.327969297904}
+  expect match

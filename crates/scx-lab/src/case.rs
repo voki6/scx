@@ -135,19 +135,89 @@ pub enum Node {
         /// The tool.
         b: usize,
     },
-    /// A blend of `body`'s edges chosen by origin: those between a face descended from a
-    /// primitive of `from.0` and a face descended from a primitive of `from.1`.
+    /// A blend of `body`'s edges chosen by origin ([`Edges`]).
     Blend {
         /// The body blended.
         body: usize,
-        /// The two shapes whose descendants' common edges are blended.
-        from: (usize, usize),
+        /// Which of its edges are blended.
+        from: Edges,
         /// Round or chamfer.
         kind: BlendKind,
         /// The radius or chamfer distance.
         size: f64,
     },
 }
+
+/// Which edges of its body a blend takes, chosen by the faces they bound.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Edges {
+    /// `between(a, b)`: those between a face descended from a primitive of `a` and a face
+    /// descended from a primitive of `b`.
+    Between(usize, usize),
+    /// `in_plane(of, point, normal)` (PF5895): every edge of a planar face descended from a
+    /// primitive of `of` that lies in the plane through `point` square to `normal` (either
+    /// side): a box's top face's edges, say. Only plane faces are matched; a face whose plane
+    /// was rewritten as a NURBS surface is not.
+    InPlane {
+        /// The shape whose descendants' faces are matched.
+        of: usize,
+        /// A point of the plane.
+        point: [f64; 3],
+        /// The plane's normal (any length but zero).
+        normal: [f64; 3],
+    },
+}
+
+impl Edges {
+    /// The shapes the selection names.
+    #[must_use]
+    pub fn shapes(&self) -> Vec<usize> {
+        match *self {
+            Self::Between(a, b) => vec![a, b],
+            Self::InPlane { of, .. } => vec![of],
+        }
+    }
+}
+
+/// The relative distance within which a face's plane is the plane an [`Edges::InPlane`] names:
+/// the angle between their normals (radians) and the plane's distance from the point, over
+/// the larger of 1 mm and the point's distance from the origin. Both kernels place a box's face
+/// from the frame the script gives within a few roundings (1e-15 relative); a face of another
+/// plane is a script's own choice of a different plane, so any gap far above the roundings and
+/// far below a modelled offset does: 1e-9.
+pub const IN_PLANE: f64 = 1e-9;
+
+/// Whether the plane through `origin` with normal `n` is the plane through `point` with normal
+/// `normal` ([`IN_PLANE`]), either side. Shared by the lab's scx and pin builds, so both pick
+/// alike.
+#[must_use]
+pub fn same_plane(origin: [f64; 3], n: [f64; 3], point: [f64; 3], normal: [f64; 3]) -> bool {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (ln, lm) = (dot(n, n).sqrt(), dot(normal, normal).sqrt());
+    if !(ln > 0.0 && lm > 0.0) {
+        return false;
+    }
+    // the sine of the angle between the normals, from their cross product
+    let c = [
+        n[1] * normal[2] - n[2] * normal[1],
+        n[2] * normal[0] - n[0] * normal[2],
+        n[0] * normal[1] - n[1] * normal[0],
+    ];
+    let sin = dot(c, c).sqrt() / (ln * lm);
+    let gap = [
+        origin[0] - point[0],
+        origin[1] - point[1],
+        origin[2] - point[2],
+    ];
+    let scale = dot(point, point).sqrt().max(1.0);
+    sin <= IN_PLANE && (dot(gap, normal) / lm).abs() <= IN_PLANE * scale
+}
+
+/// The standard parameter every case has (PF5895): `nurbs` = `on` converts every input body
+/// of the case's final operation (the shown shape's) to its exact NURBS form just before it,
+/// on both kernels, so the operation runs on the NURBS route. Declared by the lab after the
+/// script, last, as a choice of `off` (the default) and `on`.
+pub const NURBS: &str = "nurbs";
 
 /// What a script expects of one shape.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -267,6 +337,27 @@ impl Case {
     #[must_use]
     pub fn shown(&self) -> Option<usize> {
         self.show.or_else(|| self.nodes.len().checked_sub(1))
+    }
+
+    /// Whether the case runs with the NURBS switch on ([`NURBS`]).
+    #[must_use]
+    pub fn nurbs(&self) -> bool {
+        matches!(self.point.get(NURBS), Some(Value::Text(t)) if t == "on")
+    }
+
+    /// The node whose inputs the NURBS switch converts and those inputs, once each in order:
+    /// the shown shape and its operands (a Boolean's two, a blend's body). `None` for a
+    /// primitive shown, or no shape: there is no final operation to run on NURBS inputs.
+    #[must_use]
+    pub fn final_operation(&self) -> Option<(usize, Vec<usize>)> {
+        let n = self.shown()?;
+        let inputs = match self.nodes.get(n)? {
+            Node::Boolean { a, b, .. } if a == b => vec![*a],
+            Node::Boolean { a, b, .. } => vec![*a, *b],
+            Node::Blend { body, .. } => vec![*body],
+            Node::Cylinder { .. } | Node::Sphere { .. } | Node::Block { .. } => return None,
+        };
+        Some((n, inputs))
     }
 }
 

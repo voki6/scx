@@ -14,9 +14,11 @@ use crate::camera::Camera;
 use crate::display::{self, DisplayMode, View};
 use crate::job::{Done, Request, Runner, Shown};
 use crate::pin::{Pairing, PinDone, PinRunner, Side};
+use crate::points::{self, Points};
 use crate::render::{self, Geometry};
 use crate::scene::Scene;
 use crate::sched::{Action, Event, Sched};
+use crate::source::PinSource;
 
 /// The surface kinds in the legend's order, with their colours (sRGB).
 pub const KINDS: [(&str, [u8; 3]); 8] = [
@@ -49,6 +51,53 @@ pub enum Pick {
     Face(usize),
     /// An edge, by its index in the scene.
     Edge(usize),
+    /// A vertex, by its index in the scene's [`Scene::verts`] (on the solidcore view, those
+    /// of the pin's body as read into scx: `App::pin_verts`).
+    Vertex(usize),
+}
+
+/// The colour of the picked edge or vertex (sRGB).
+pub const PICKED: [u8; 3] = [255, 30, 30];
+
+/// The colour the hovered edge or vertex is outlined in on the view (sRGB).
+pub const HOVERED: [u8; 3] = [255, 140, 0];
+
+/// What the pointer is over on a view (PF5985), with what it was found for: recomputed
+/// only when the pointer, the camera or the drawn scenes change, so a still pointer costs
+/// nothing per frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Hover {
+    /// The pointer, the camera and the scenes' generation it was found for.
+    key: (egui::Pos2, Camera, u64),
+    /// Whether it is on the solidcore view.
+    pin: bool,
+    /// What is under it.
+    pick: Option<Pick>,
+}
+
+/// A titled group of the legend's swatches, two to a row in small type, each meaning in
+/// full on hover.
+fn swatches(ui: &mut egui::Ui, title: &str, id: &str, items: &[([u8; 3], String, &str)]) {
+    ui.label(RichText::new(title).small().strong());
+    egui::Grid::new(id)
+        .num_columns(2)
+        .spacing(egui::vec2(10.0, 2.0))
+        .show(ui, |ui| {
+            for (k, (c, text, tip)) in items.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, 2.0, Color32::from_rgb(c[0], c[1], c[2]));
+                    ui.label(RichText::new(text.as_str()).small());
+                })
+                .response
+                .on_hover_text(*tip);
+                if k % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
 }
 
 /// The lab server as the window shows it (natively): the address box, the server connected
@@ -64,7 +113,10 @@ struct Remote {
 
 /// A connection's end: the server, and its cases or why there are none.
 #[cfg(not(target_arch = "wasm32"))]
-type Connected = (String, Result<Vec<crate::Offered>, String>);
+type Connected = (
+    String,
+    Result<(Vec<crate::Offered>, crate::PointsText), String>,
+);
 
 /// The viewer.
 #[allow(clippy::struct_excessive_bools)] // independent switches of the view
@@ -80,9 +132,16 @@ pub struct App {
     /// not the one offered.
     editor: crate::editor::Editor,
     running: Option<Arc<str>>,
+    /// Each case's test points file text, by case name (PF5896), and the current case's
+    /// points: picked to set every parameter, left by any edit.
+    test_points_text: crate::PointsText,
+    test_points: Points,
     #[cfg(not(target_arch = "wasm32"))]
     remote: Remote,
     case: usize,
+    /// The case the address names that this viewer does not have (someone else's local copy):
+    /// said so, and no case is shown or built until one is picked (PF5962).
+    missing: Option<String>,
     params: Vec<Param>,
     about: String,
     point: Point,
@@ -113,6 +172,12 @@ pub struct App {
     beside: bool,
     pairing: Pairing,
     pin_geometry: Arc<Geometry>,
+    /// The solidcore view's source (PF5920: the pin's own mesh by default), whether scx's
+    /// check of the pin's body is set beside the pin's, and the face or edge picked on it
+    /// (PF5921).
+    pin_source: PinSource,
+    pin_check: bool,
+    pin_pick: Option<Pick>,
     /// The last geometry generation handed out (both views draw from one count).
     generations: u64,
     /// The frame's time (egui's, seconds), when the newest request was asked, and how long
@@ -121,6 +186,8 @@ pub struct App {
     now: f64,
     asked: f64,
     timings: Vec<(String, f64)>,
+    /// What scx's stages took where they ran, for the newest request (the details panel).
+    scx_times: crate::pin::ScxTimes,
     camera: Camera,
     fit: bool,
     faces: bool,
@@ -128,7 +195,15 @@ pub struct App {
     /// What the faces show (PF5922): both views, and the page's address.
     view: View,
     pick: Option<Pick>,
+    /// What the pointer is over (PF5985): its details shown beside the pointer.
+    hover: Option<Hover>,
     gpu: bool,
+    /// The Report action (PF5894): its courier, the open report (the capture as it was when
+    /// the window opened, and the draft), what the last send said, the statuses listed.
+    courier: crate::report::Courier,
+    reporting: Option<(crate::report::Capture, crate::report::Draft)>,
+    report_note: String,
+    statuses: Option<Result<Vec<crate::report::Status>, String>>,
 }
 
 /// The mode the viewer opens in when the address names none: Sample, the quicker arm
@@ -177,6 +252,8 @@ impl App {
                 .collect(),
             editor: crate::editor::Editor::default(),
             running: None,
+            test_points_text: crate::bundled_points(),
+            test_points: Points::default(),
             #[cfg(not(target_arch = "wasm32"))]
             remote: Remote {
                 text: crate::server::default_server().unwrap_or_default(),
@@ -186,6 +263,7 @@ impl App {
                 repaint: cc.egui_ctx.clone(),
             },
             case: 0,
+            missing: None,
             params: Vec::new(),
             about: String::new(),
             point: Point::new(),
@@ -205,9 +283,13 @@ impl App {
             beside: true,
             pairing: Pairing::default(),
             pin_geometry: Arc::new(Geometry::default()),
+            pin_source: PinSource::default(),
+            pin_check: false,
+            pin_pick: None,
             generations: 0,
             now: 0.0,
             asked: 0.0,
+            scx_times: crate::pin::ScxTimes::default(),
             timings: Vec::new(),
             camera: Camera::framing([0.0; 3], 10.0),
             fit: true,
@@ -215,30 +297,43 @@ impl App {
             edges: true,
             view: crate::link::read_view(),
             pick: None,
+            hover: None,
             gpu,
+            courier: {
+                let ctx = cc.egui_ctx.clone();
+                crate::report::Courier::new(move || ctx.request_repaint())
+            },
+            reporting: None,
+            report_note: String::new(),
+            statuses: None,
         };
         let (case, point, mode) = crate::link::read();
-        app.choose(
-            case.as_deref()
-                .and_then(|n| app.list.iter().position(|(c, _)| **c == *n))
-                .unwrap_or(0),
-        );
-        for (k, v) in point {
-            if let Some(p) = app.params.iter().find(|p| p.name == k) {
-                let v = match p.range {
-                    Range::Number { .. } => v.parse().ok().map(Value::Num),
-                    Range::Choice(_) => Some(Value::Text(v)),
-                };
-                if let Some(v) = v.filter(|v| p.admits(v)) {
-                    app.point.insert(k, v);
+        let opens = crate::link::opens(&app.list, case.as_deref());
+        app.choose(match opens {
+            crate::link::Opens::Case(i) => i,
+            _ => 0,
+        });
+        app.sched.on(Event::Pin(app.beside));
+        if let crate::link::Opens::Missing(name) = opens {
+            // never quietly the built-in case: the address stays as it is, nothing is built
+            app.missing = Some(name);
+        } else {
+            for (k, v) in point {
+                if let Some(p) = app.params.iter().find(|p| p.name == k) {
+                    let v = match p.range {
+                        Range::Number { .. } => v.parse().ok().map(Value::Num),
+                        Range::Choice(_) => Some(Value::Text(v)),
+                    };
+                    if let Some(v) = v.filter(|v| p.admits(v)) {
+                        app.point.insert(k, v);
+                    }
                 }
             }
+            if let Some(m) = mode.as_deref().and_then(Mode::named) {
+                app.mode = m;
+            }
+            app.edit(false);
         }
-        if let Some(m) = mode.as_deref().and_then(Mode::named) {
-            app.mode = m;
-        }
-        app.sched.on(Event::Pin(app.beside));
-        app.edit(false);
         // the default server (the lab's own, on the tailnet) is connected to at start: its
         // cases replace the built-in ones once they come; unreachable, the built-in ones stay
         #[cfg(not(target_arch = "wasm32"))]
@@ -251,12 +346,19 @@ impl App {
     /// Picks the case at `i`: its parameters at their defaults.
     fn choose(&mut self, i: usize) {
         self.case = i;
+        self.missing = None;
         self.fit = true;
         self.running = None;
         if let Some((name, source)) = self.list.get(i) {
             self.editor.show(name, source);
         }
         let source = self.list.get(i).map(|c| c.1.clone());
+        self.test_points = Points::load(
+            self.list
+                .get(i)
+                .and_then(|c| self.test_points_text.get(&*c.0))
+                .map(|t| &**t),
+        );
         match load(source.as_deref().unwrap_or(""), &Point::new()) {
             Ok(c) => {
                 self.point = defaults(&c.params);
@@ -331,10 +433,55 @@ impl App {
                 self.params = c.params;
                 self.about = c.about;
                 self.point = point;
+                self.keep_edit(&text);
                 let offered = self.list.get(self.case).map(|c| c.1.clone());
                 self.running = (offered.as_deref() != Some(&*text)).then_some(text);
                 self.edit(false);
             }
+        }
+    }
+
+    /// The edit `text` of the case shown, which loads, is kept (row PF5962): the first edit of
+    /// a published case makes a copy `NAME_2` (`NAME_3`, ...) that the editor, the view and the
+    /// address show from then on, never changing the case itself; the edits of a copy (or of any
+    /// case of the user's) are stored under its name. A store that cannot be written is said in
+    /// the pane; the case still runs.
+    fn keep_edit(&mut self, text: &str) {
+        let comparable = &self.comparable;
+        let published = |n: &str| {
+            crate::CASES.iter().any(|c| c.0 == n) || comparable.iter().any(|c| *c.0 == *n)
+        };
+        let made = crate::copy::first_edit(
+            &mut self.list,
+            &mut self.test_points_text,
+            self.case,
+            text,
+            published,
+        );
+        let name = match &made {
+            Some(m) => m.name.clone(),
+            None => self.name(),
+        };
+        if made.is_none() && published(&name) {
+            return;
+        }
+        let mut stored = crate::store::save(&name, "rhai", text);
+        if let Some(m) = &made {
+            self.case = m.index;
+            self.editor.name = name.to_string();
+            self.test_points = Points::load(m.points.as_deref());
+            if let (Ok(_), Some(p)) = (&stored, &m.points) {
+                stored = crate::store::save(&name, "points", p);
+            }
+            self.editor.note = Some(match &stored {
+                Ok(at) => (
+                    format!("an edit of a built-in case is a copy: {name}, in {at}"),
+                    false,
+                ),
+                Err(e) => (format!("{name} is a copy, not stored: {e}"), true),
+            });
+        } else if let Err(e) = stored {
+            self.editor.note = Some((format!("{name} not stored: {e}"), true));
         }
     }
 
@@ -467,6 +614,7 @@ impl App {
         self.seq += 1;
         self.asked = self.now;
         self.timings.clear();
+        self.scx_times = crate::pin::ScxTimes::default();
         self.building = true;
         self.report = None;
         self.checking = None;
@@ -526,7 +674,8 @@ impl App {
                 .take(ask, Err(crate::pin::NOT_FOR_EDITED.to_string()));
             return;
         }
-        self.pins.ask(ask, &name, &source, &self.point, self.mode);
+        self.pins
+            .ask(ask, &name, &source, &self.point, self.mode, self.pin_check);
     }
 
     /// The comparison to show: the newest request's, once its body is on screen too.
@@ -550,6 +699,7 @@ impl App {
             return;
         }
         self.timed("solidcore");
+        self.pin_pick = None;
         self.mark_scx();
         self.upload();
     }
@@ -557,13 +707,179 @@ impl App {
     /// The colour map's one scale for both views (PF5922): the larger of the two bodies' own,
     /// so the same colour means the same curvature on either side.
     fn shared_scale(&self) -> f64 {
-        let pin = self.side().and_then(|s| s.scene.as_ref().ok());
-        let bends: Vec<&display::Bend> = [self.scene(), pin]
+        let bends: Vec<&display::Bend> = [self.scene(), self.pin_scene()]
             .into_iter()
             .flatten()
             .map(|s| &s.bend)
             .collect();
         display::shared_scale(self.view.mode, &bends)
+    }
+
+    /// The solidcore view's drawn scene: the chosen source's (PF5920).
+    fn pin_scene(&self) -> Option<&Scene> {
+        let s = self.side()?;
+        match self.pin_source {
+            PinSource::Full => s.view.full.as_ref().ok(),
+            PinSource::ScxMesher => s.scene.as_ref().ok(),
+        }
+    }
+
+    /// Opens the Report window on the current case as it stands now.
+    fn open_report(&mut self) {
+        let (name, source) = self
+            .list
+            .get(self.case)
+            .cloned()
+            .unwrap_or_else(|| ("".into(), "".into()));
+        let scx_failed = self
+            .check_failed
+            .as_ref()
+            .map(|(s, why)| format!("{} did not run: {why}", check_name(*s)))
+            .or_else(|| {
+                self.built
+                    .as_ref()
+                    .filter(|b| b.seq == self.seq)
+                    .and_then(|b| b.case.as_ref().err())
+                    .map(|e| format!("the script refused the point: {e}"))
+            });
+        let comparison = if !self.beside {
+            crate::report::comparison_json(Err("solidcore beside is off"))
+        } else if let Some(e) = self.pairing.error(self.seq) {
+            crate::report::comparison_json(Err(e))
+        } else {
+            crate::report::comparison_json(Ok(self.side()))
+        };
+        let capture = crate::report::capture(
+            &name,
+            &source,
+            &self.point,
+            self.mode,
+            self.report.as_ref().map(|(s, r)| (*s, &**r)),
+            scx_failed,
+            comparison,
+            &self.timings,
+        );
+        let draft = crate::report::Draft::for_point(&self.point);
+        self.reporting = Some((capture, draft));
+        self.report_note.clear();
+        self.courier.list();
+    }
+
+    /// The Report window, while a report is open.
+    fn report_window(&mut self, ctx: &egui::Context) {
+        let Some((capture, draft)) = &mut self.reporting else {
+            return;
+        };
+        let mut open = true;
+        let mut send = false;
+        let mut refresh = false;
+        egui::Window::new("Report a problem")
+            .open(&mut open)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                report_form(ui, capture, draft);
+                ui.horizontal(|ui| {
+                    send = ui
+                        .add_enabled(
+                            !draft.description.trim().is_empty(),
+                            egui::Button::new("Send report"),
+                        )
+                        .on_hover_text("to the lab server's report inbox, for triage")
+                        .clicked();
+                    ui.label(RichText::new(&self.report_note).small());
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Reports").strong());
+                    refresh = ui.small_button("Refresh").clicked();
+                });
+                statuses(ui, self.statuses.as_ref());
+            });
+        if send {
+            let body = crate::report::body(capture, draft).line();
+            self.report_note = "sending...".to_string();
+            self.courier.send(body);
+        }
+        if refresh {
+            self.courier.list();
+        }
+        if !open {
+            self.reporting = None;
+        }
+    }
+
+    fn take_errand(&mut self, e: crate::report::Errand) {
+        match e {
+            crate::report::Errand::Sent(Ok(id)) => {
+                self.report_note = format!("sent: report {id}");
+                if let Some((_, d)) = &mut self.reporting {
+                    d.description.clear();
+                }
+                self.courier.list();
+            }
+            crate::report::Errand::Sent(Err(e)) => self.report_note = format!("not sent: {e}"),
+            crate::report::Errand::Listed(l) => self.statuses = Some(l),
+        }
+    }
+
+    /// The vertices a pick on the solidcore view indexes: those of the pin's body as read
+    /// into scx (the pin's own mesh carries none), whichever source is drawn.
+    fn pin_verts(&self) -> &[crate::scene::VertexInfo] {
+        self.side()
+            .and_then(|s| s.scene.as_ref().ok())
+            .map_or(&[], |s| &s.verts)
+    }
+
+    /// What the details say of `pick` on the solidcore view (PF5985): a face's record
+    /// position, kind, area and findings by the pin ([`crate::source::face_lines`]), then what
+    /// the pin's body read into scx says of the entity of the same id (its surface's or
+    /// curve's parameters); where the pin exposes less, what it has.
+    fn pin_details(&self, pick: Pick) -> Vec<String> {
+        let (Some(side), Some(drawn)) = (self.side(), self.pin_scene()) else {
+            return Vec::new();
+        };
+        let read = side.scene.as_ref().ok();
+        let verts = self.pin_verts();
+        let same = |id: &str, face: bool| -> Vec<String> {
+            let Some(r) = read else { return Vec::new() };
+            let found = if face {
+                r.faces.iter().position(|f| f.id == id).map(Pick::Face)
+            } else {
+                r.edges.iter().position(|e| e.id == id).map(Pick::Edge)
+            };
+            found.map_or_else(Vec::new, |p| {
+                details(r, &r.verts, p).into_iter().skip(1).collect()
+            })
+        };
+        match pick {
+            Pick::Face(i) => {
+                let Some(f) = drawn.faces.get(i) else {
+                    return Vec::new();
+                };
+                let mut out = crate::source::face_lines(&side.view, &f.id);
+                let read = same(&f.id, true);
+                if !read.is_empty() {
+                    out.push("read into scx:".to_string());
+                    out.extend(read);
+                }
+                out
+            }
+            Pick::Edge(i) => {
+                let Some(e) = drawn.edges.get(i) else {
+                    return Vec::new();
+                };
+                let mut out = vec![format!("edge {}", e.id)];
+                let read = same(&e.id, false);
+                if read.is_empty() {
+                    out.push("(no edge of this id on the body read into scx)".to_string());
+                } else {
+                    out.push("read into scx:".to_string());
+                    out.extend(read);
+                }
+                out
+            }
+            Pick::Vertex(_) => details(drawn, verts, pick),
+        }
     }
 
     fn scene(&self) -> Option<&Scene> {
@@ -576,6 +892,9 @@ impl App {
 
     /// The view changed: both views redrawn and the address updated.
     fn legend_changed(&mut self) {
+        if self.missing.is_some() {
+            return;
+        }
         self.upload();
         crate::link::write(
             self.list.get(self.case).map_or("", |c| &*c.0),
@@ -599,8 +918,26 @@ impl App {
         );
         g.generation = self.generations;
         self.geometry = Arc::new(g);
-        let pin = self.side().and_then(|s| s.scene.as_ref().ok());
-        let mut g = geometry(pin, None, self.faces, self.edges, self.view, scale);
+        // what only one check found is marked while scx's check is shown beside the pin's
+        let pin = self.pin_scene().map(|scene| {
+            let mut scene = scene.clone();
+            if let Some(s) = self.side() {
+                s.view.mark(&mut scene, self.pin_check);
+            }
+            // the pin's own mesh has no vertices: a vertex pick is on its body read into scx
+            if scene.verts.is_empty() {
+                scene.verts = self.pin_verts().to_vec();
+            }
+            scene
+        });
+        let mut g = geometry(
+            pin.as_ref(),
+            self.pin_pick,
+            self.faces,
+            self.edges,
+            self.view,
+            scale,
+        );
         g.generation = self.generations + 1;
         self.pin_geometry = Arc::new(g);
     }
@@ -621,7 +958,16 @@ impl App {
                     self.shown(*b, point);
                 }
             }
-            Done::Checked { seq, scope, report } if seq == self.seq => {
+            Done::Checked {
+                seq,
+                scope,
+                report,
+                took,
+            } if seq == self.seq => {
+                match scope {
+                    Scope::Full => self.scx_times.full_check = took,
+                    _ => self.scx_times.feature_check = took,
+                }
                 if self.checking == Some(scope) {
                     self.checking = None;
                 }
@@ -664,6 +1010,9 @@ impl App {
             self.fit = false;
         }
         self.pick = None;
+        if current {
+            self.scx_times.build = b.took;
+        }
         self.built = Some(b);
         self.built_point = point.filter(|_| !current);
         if current {
@@ -697,13 +1046,21 @@ impl App {
     /// Offers `list` as the cases (a server's, or the local ones), keeping the case shown
     /// where the new list has one of its name.
     #[cfg(not(target_arch = "wasm32"))]
-    fn offer(&mut self, list: Vec<crate::Offered>) {
-        let name = self.list.get(self.case).map(|c| c.0.clone());
+    fn offer(&mut self, list: Vec<crate::Offered>, points: crate::PointsText) {
+        // a case the address named and the viewer lacked may be the new list's
+        let name = self
+            .missing
+            .as_deref()
+            .map(Arc::<str>::from)
+            .or_else(|| self.list.get(self.case).map(|c| c.0.clone()));
+        let was_missing = self.missing.is_some();
         self.list = list;
-        let i = name
-            .and_then(|n| self.list.iter().position(|(c, _)| *c == n))
-            .unwrap_or(0);
-        self.choose(i);
+        self.test_points_text = points;
+        let found = name.and_then(|n| self.list.iter().position(|(c, _)| *c == n));
+        if found.is_none() && was_missing {
+            return;
+        }
+        self.choose(found.unwrap_or(0));
         self.edit(false);
     }
 
@@ -723,11 +1080,11 @@ impl App {
             Ok((root, got)) => {
                 self.remote.connecting = None;
                 match got {
-                    Ok(list) => {
+                    Ok((list, points)) => {
                         crate::server::set_connected(Some(root.clone()));
                         self.remote.connected = Some(root);
                         self.comparable.clone_from(&list);
-                        self.offer(list);
+                        self.offer(list, points);
                     }
                     Err(why) => self.remote.note = why,
                 }
@@ -758,7 +1115,7 @@ impl App {
                         .iter()
                         .map(|&(n, s)| (n.into(), s.into()))
                         .collect();
-                    self.offer(crate::offered());
+                    self.offer(crate::offered(), crate::bundled_points());
                 }
             }
         });
@@ -782,7 +1139,11 @@ impl App {
         self.server_box(ui);
         let mut choose = None;
         egui::ComboBox::from_label("case")
-            .selected_text(self.list.get(self.case).map_or("", |c| &*c.0))
+            .selected_text(if self.missing.is_some() {
+                "(not available)"
+            } else {
+                self.list.get(self.case).map_or("", |c| &*c.0)
+            })
             .show_ui(ui, |ui| {
                 for (i, (name, _)) in self.list.iter().enumerate() {
                     if ui.selectable_label(i == self.case, &**name).clicked() {
@@ -790,9 +1151,14 @@ impl App {
                     }
                 }
             });
-        if let Some(i) = choose.filter(|i| *i != self.case) {
+        if let Some(i) = choose.filter(|i| *i != self.case || self.missing.is_some()) {
             self.choose(i);
             self.edit(false);
+        }
+        if let Some(name) = &self.missing {
+            ui.colored_label(Color32::LIGHT_RED, crate::link::missing_text(name));
+            ui.label(RichText::new("pick a case above").small());
+            return;
         }
         ui.label(RichText::new(&self.about).small());
         ui.checkbox(&mut self.editor.open, "script editor")
@@ -814,6 +1180,8 @@ impl App {
         // a slider's value builds at once while dragged (row PF5901); a click, a choice or
         // the defaults are an edit the user has stopped at
         let (mut changed, mut held, mut released) = (false, false, false);
+        // picking a test point sets every parameter at once: a click, an edit stopped at
+        changed |= self.points_ui(ui);
         for p in &self.params {
             let Some(v) = self.point.get_mut(&p.name) else {
                 continue;
@@ -830,6 +1198,20 @@ impl App {
                         held |= r.dragged();
                     }
                     released |= r.drag_stopped();
+                }
+                // an off/on choice is a checkbox: the NURBS switch (`nurbs`, PF5895), a
+                // case's own (`fillet_top`)
+                (Range::Choice(options), Value::Text(s)) if is_switch(options) => {
+                    let mut on = s == "on";
+                    let label = if p.name == scx_lab::case::NURBS {
+                        "nurbs: inputs of the final operation as NURBS"
+                    } else {
+                        p.name.as_str()
+                    };
+                    if ui.checkbox(&mut on, label).changed() {
+                        *s = if on { "on" } else { "off" }.to_string();
+                        changed = true;
+                    }
                 }
                 (Range::Choice(options), Value::Text(s)) => {
                     egui::ComboBox::from_label(&p.name)
@@ -874,6 +1256,9 @@ impl App {
                 self.upload();
             }
         }
+        if self.beside {
+            self.source_choice(ui);
+        }
         if ui
             .add_enabled(self.full_askable(), egui::Button::new("Full check"))
             .on_hover_text("check the face pairs too (slow); each edit checks everything else")
@@ -897,6 +1282,13 @@ impl App {
         if (f, e) != (self.faces, self.edges) {
             self.upload();
         }
+        if ui
+            .button("Report...")
+            .on_hover_text("report a problem with this case as it stands: the values, both kernels' outcomes and your description")
+            .clicked()
+        {
+            self.open_report();
+        }
         if ui.button("fit view").clicked()
             && let Some(s) = self.scene()
         {
@@ -904,55 +1296,88 @@ impl App {
         }
         ui.separator();
         self.legend(ui);
-        ui.label(RichText::new("surface kinds").strong());
-        let counts = self
-            .report()
-            .map_or_else(Default::default, |r| r.surfaces.clone());
-        for (kind, c) in KINDS {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, 2.0, Color32::from_rgb(c[0], c[1], c[2]));
-                let n = counts.get(kind).copied().unwrap_or(0);
-                ui.label(if n > 0 {
-                    format!("{kind}: {n}")
-                } else {
-                    kind.to_string()
-                });
-            });
-        }
-        for (c, what) in [
-            (crate::job::TOOL_TINT, "tool of a failed Boolean"),
-            (crate::scene::TARGET, "edges a failed blend took"),
-            (
-                crate::scene::NAMED,
-                "the inputs' counterparts of what the failed operation's error names",
-            ),
-            (
-                crate::scene::DIFFERS,
-                "edges with no partner on the other side",
-            ),
-            (
-                crate::scene::UNRESOLVED,
-                "edges neither paired nor proved apart",
-            ),
-        ] {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, 2.0, Color32::from_rgb(c[0], c[1], c[2]));
-                ui.label(what);
-            });
-        }
-        ui.separator();
         ui.label(
-            RichText::new("drag: orbit; right or shift drag: pan; wheel: zoom; click: pick")
-                .small(),
+            RichText::new(
+                "drag: orbit; right or shift drag: pan; wheel: zoom; click: pick; \
+                 hover: details",
+            )
+            .small(),
         );
     }
 
-    /// The curvature colour map's legend, or the zebra's and iso lines' note (PF5922).
+    /// The legend (PF5985, Brett 12-20): one collapsible block, what each colour on the view
+    /// means, grouped: the faces' colours (by surface kind, or the display mode's scale), the
+    /// edges' and the highlights'; small swatches two to a row, each long meaning on hover.
     fn legend(&self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new(RichText::new("Legend").strong())
+            .default_open(true)
+            .show(ui, |ui| {
+                let mode = self.view.mode;
+                if matches!(mode, DisplayMode::Kind | DisplayMode::Iso) {
+                    let counts = self
+                        .report()
+                        .map_or_else(Default::default, |r| r.surfaces.clone());
+                    let items: Vec<([u8; 3], String, &str)> = KINDS
+                        .iter()
+                        .map(|&(kind, c)| {
+                            let n = counts.get(kind).copied().unwrap_or(0);
+                            let text = if n > 0 {
+                                format!("{kind} {n}")
+                            } else {
+                                kind.to_string()
+                            };
+                            (c, text, "faces of this surface kind (count on scx's body)")
+                        })
+                        .collect();
+                    swatches(ui, "faces by surface kind", "legend kinds", &items);
+                }
+                self.mode_legend(ui);
+                let edges: Vec<([u8; 3], String, &str)> = vec![
+                    ([20, 20, 26], "edge".into(), "an edge of the body"),
+                    (PICKED, "picked".into(), "the picked edge (or vertex)"),
+                    (
+                        crate::scene::TARGET,
+                        "blend's edges".into(),
+                        "edges a failed blend took",
+                    ),
+                    (
+                        crate::scene::DIFFERS,
+                        "no partner".into(),
+                        "edges with no partner on the other kernel's body",
+                    ),
+                    (
+                        crate::scene::UNRESOLVED,
+                        "unresolved".into(),
+                        "edges neither paired nor proved apart",
+                    ),
+                ];
+                swatches(ui, "edges", "legend edges", &edges);
+                let mut marks: Vec<([u8; 3], String, &str)> = vec![
+                    (
+                        crate::job::TOOL_TINT,
+                        "Boolean tool".into(),
+                        "the tool of a failed Boolean",
+                    ),
+                    (
+                        crate::scene::NAMED,
+                        "error names".into(),
+                        "the faces, edges and vertices (crosses) the failed operation's error \
+                         names, on its inputs",
+                    ),
+                ];
+                if self.beside && self.pin_check {
+                    marks.push((
+                        crate::source::ONE_SIDE,
+                        "one check only".into(),
+                        "what only one of the two checks of the solidcore body found",
+                    ));
+                }
+                swatches(ui, "highlights", "legend marks", &marks);
+            });
+    }
+
+    /// The curvature colour map's legend, or the zebra's and iso lines' note (PF5922).
+    fn mode_legend(&self, ui: &mut egui::Ui) {
         let mode = self.view.mode;
         if let Some(unit) = mode.unit() {
             let scale = self.shared_scale();
@@ -1000,7 +1425,79 @@ impl App {
                 }
             });
         }
-        ui.separator();
+    }
+
+    /// The case's test points (PF5896): name, status and row of each; picking one sets every
+    /// parameter and the mode, and editing any of them leaves it ("custom"). Whether it was
+    /// picked is read from the values, so no edit path need forget it. True when a point was
+    /// picked (the parameters changed).
+    fn points_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        if let Some(e) = &self.test_points.error {
+            ui.colored_label(Color32::LIGHT_RED, e);
+        }
+        if self.test_points.list().is_empty() {
+            return false;
+        }
+        let current = self.test_points.current(&self.point, self.mode);
+        let mut pick = None;
+        egui::CollapsingHeader::new(RichText::new("test points").strong())
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(match current {
+                        Some(i) => format!(
+                            "point: {}",
+                            self.test_points
+                                .list()
+                                .get(i)
+                                .map_or("", |p| p.name.as_str())
+                        ),
+                        None => "custom".to_string(),
+                    })
+                    .small(),
+                );
+                for (i, p) in self.test_points.list().iter().enumerate() {
+                    let row = p
+                        .row
+                        .as_ref()
+                        .map_or_else(String::new, |r| format!(" [{r}]"));
+                    let label = format!("{}{row}: {}", p.name, points::status_text(p));
+                    if ui
+                        .selectable_label(current == Some(i), label)
+                        .on_hover_text(&p.note)
+                        .clicked()
+                    {
+                        pick = Some(i);
+                    }
+                }
+                if let Some(p) = current.and_then(|i| self.test_points.list().get(i)) {
+                    ui.label(RichText::new(&p.note).small());
+                    if let Some(sig) = &p.signature {
+                        ui.label(RichText::new(format!("signature {sig}")).small());
+                    }
+                    // the CI's judgement is of the Full check: say so when it is that
+                    match self.report.as_ref().filter(|(s, _)| *s == Scope::Full) {
+                        Some((_, r)) if !self.building => {
+                            ui.label(
+                                RichText::new(format!("now: {}", points::live_text(p, r))).small(),
+                            );
+                        }
+                        _ => {
+                            ui.label(RichText::new("Full check for its standing").small());
+                        }
+                    }
+                }
+            });
+        if let Some(i) = pick {
+            match self
+                .test_points
+                .pick(i, &self.params, &mut self.point, &mut self.mode)
+            {
+                Ok(()) => return true,
+                Err(e) => self.test_points.error = Some(e),
+            }
+        }
+        false
     }
 
     fn right(&mut self, ui: &mut egui::Ui) {
@@ -1010,8 +1507,10 @@ impl App {
             }
             if self.beside {
                 self.beside_table(ui);
+                self.pin_view_panel(ui);
                 ui.separator();
             }
+            self.timing_table(ui);
             let Some(b) = &self.built else { return };
             if let Err(e) = &b.case {
                 ui.colored_label(Color32::LIGHT_RED, format!("case refused: {e}"));
@@ -1043,14 +1542,9 @@ impl App {
                 ui.separator();
                 ui.label(RichText::new("picked").strong());
                 match self.pick {
-                    Some(Pick::Face(i)) => {
-                        if let Some(f) = s.faces.get(i) {
-                            ui.label(format!("face {} - {}", f.id, f.kind));
-                        }
-                    }
-                    Some(Pick::Edge(i)) => {
-                        if let Some(e) = s.edges.get(i) {
-                            ui.label(format!("edge {} - {}", e.id, e.kind));
+                    Some(p) => {
+                        for l in details(s, &s.verts, p) {
+                            ui.label(RichText::new(l).small());
                         }
                     }
                     None => {
@@ -1085,6 +1579,116 @@ impl App {
                 self.upload();
             }
         });
+    }
+
+    /// The solidcore view's source and scx's check toggle (PF5920).
+    fn source_choice(&mut self, ui: &mut egui::Ui) {
+        let was = self.pin_source;
+        egui::ComboBox::from_label("solidcore view")
+            .selected_text(self.pin_source.label())
+            .show_ui(ui, |ui| {
+                for s in PinSource::ALL {
+                    ui.selectable_value(&mut self.pin_source, s, s.label());
+                }
+            });
+        if self.pin_source != was {
+            self.pin_pick = None;
+            self.upload();
+        }
+        if ui
+            .checkbox(&mut self.pin_check, "scx check of the solidcore body")
+            .on_hover_text(
+                "scx's Full check of the pin's body read into scx, beside the pin's own check; \
+                 what only one check finds is marked on the solidcore view",
+            )
+            .changed()
+        {
+            if self.pin_check && self.side().is_some_and(|s| s.view.check.is_none()) {
+                self.ask_pin();
+            }
+            self.upload();
+        }
+    }
+
+    /// The solidcore view's source, the face picked on it and scx's check of the pin's body
+    /// beside the pin's (PF5920, PF5921).
+    fn pin_view_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.side() else { return };
+        let v = &s.view;
+        ui.separator();
+        ui.label(RichText::new(format!("solidcore view: {}", self.pin_source.label())).strong());
+        if let Some(p) = v
+            .sources
+            .get(usize::from(self.pin_source == PinSource::ScxMesher))
+        {
+            ui.label(RichText::new(format!("geometry: {}", p.geometry)).small());
+            ui.label(RichText::new(format!("mesh: {}", p.mesh)).small());
+            ui.label(RichText::new(format!("check: {}", p.check)).small());
+            if let Some(why) = p.why.as_ref().filter(|_| !p.available) {
+                ui.colored_label(Color32::LIGHT_RED, format!("not shown: {why}"));
+            }
+        }
+        let mut pick = None;
+        ui.label(RichText::new("picked on solidcore").strong());
+        let scene = self.pin_scene();
+        match self.pin_pick {
+            Some(p) => {
+                for l in self.pin_details(p) {
+                    ui.label(RichText::new(l).small());
+                }
+            }
+            None => {
+                ui.label("nothing (click the solidcore view)");
+            }
+        }
+        if let Some(sc) = scene {
+            egui::CollapsingHeader::new(format!("solidcore faces ({})", sc.faces.len()))
+                .id_salt("pin faces")
+                .show(ui, |ui| {
+                    for (i, f) in sc.faces.iter().enumerate() {
+                        let on = self.pin_pick == Some(Pick::Face(i));
+                        if ui
+                            .selectable_label(on, format!("{} {}", f.id, f.kind))
+                            .clicked()
+                        {
+                            pick = Some(Pick::Face(i));
+                        }
+                    }
+                });
+        }
+        if self.pin_check {
+            ui.separator();
+            ui.label(RichText::new("scx check of the solidcore body").strong());
+            match &v.check {
+                None => {
+                    let why = v
+                        .check_source
+                        .why
+                        .clone()
+                        .unwrap_or_else(|| "not run".to_string());
+                    ui.label(if self.pairing.waiting() {
+                        "running...".to_string()
+                    } else {
+                        format!("none: {why}")
+                    });
+                }
+                Some(c) => {
+                    for l in crate::source::check_lines(c) {
+                        let colour = if l.1 {
+                            let [r, g, b] = crate::source::ONE_SIDE;
+                            Color32::from_rgb(r, g, b)
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        ui.colored_label(colour, l.0);
+                    }
+                }
+            }
+        }
+        if let Some(p) = pick {
+            self.pin_pick = Some(p);
+            self.upload();
+        }
     }
 
     /// The two kernels' numbers side by side, a differing row marked.
@@ -1177,7 +1781,40 @@ impl App {
         );
     }
 
+    /// Each kernel's time for the request shown, measured where the work ran (PF5889).
+    fn timing_table(&self, ui: &mut egui::Ui) {
+        let rows = crate::pin::timing_rows(&self.scx_times, self.side());
+        if rows.is_empty() {
+            return;
+        }
+        egui::CollapsingHeader::new(RichText::new("timings (in-process)").strong())
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::Grid::new("timings")
+                    .striped(true)
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for (what, t) in rows {
+                            ui.label(what);
+                            ui.label(t);
+                            ui.end_row();
+                        }
+                    });
+            });
+        ui.separator();
+    }
+
     fn view(&mut self, ui: &mut egui::Ui) {
+        if let Some(name) = &self.missing {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new(crate::link::missing_text(name))
+                        .size(22.0)
+                        .color(Color32::LIGHT_RED),
+                );
+            });
+            return;
+        }
         let (whole, response) =
             ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         // side by side: scx on the left, the pin on the right, one camera for both
@@ -1217,31 +1854,21 @@ impl App {
             && rect.contains(at)
             && let Some(s) = self.scene()
         {
-            let to_view = |p: egui::Pos2| {
-                [
-                    f64::from((p.x - rect.left()) / rect.width()) * 2.0 - 1.0,
-                    1.0 - f64::from((p.y - rect.top()) / rect.height()) * 2.0,
-                ]
-            };
-            let v = to_view(at);
-            let to_pixels = |q: [f64; 2]| {
-                [
-                    (q[0] + 1.0) / 2.0 * f64::from(rect.width()),
-                    (1.0 - q[1]) / 2.0 * f64::from(rect.height()),
-                ]
-            };
-            let px = to_pixels(v);
-            let edge = self
-                .edges
-                .then(|| s.pick_edge(px, 6.0, |p| eye.project(p).map(to_pixels)))
-                .flatten();
-            let (o, dir) = eye.ray(v[0], v[1]);
-            let pick = edge
-                .map(Pick::Edge)
-                .or_else(|| s.pick_face(o, dir).map(|(f, _)| Pick::Face(f)));
-            self.pick = pick;
+            self.pick = pick_at(s, &s.verts, &eye, rect, at, self.edges);
             self.upload();
         }
+        // a click on the solidcore view picks on the mesh it draws, whichever source (PF5921)
+        if response.clicked()
+            && let (Some(at), Some(r)) = (response.interact_pointer_pos(), pin_rect)
+            && r.contains(at)
+        {
+            let eye = self.camera.eye(f64::from(r.width() / r.height().max(1.0)));
+            self.pin_pick = self
+                .pin_scene()
+                .and_then(|s| pick_at(s, self.pin_verts(), &eye, r, at, self.edges));
+            self.upload();
+        }
+        self.hover_at(&response, rect, pin_rect);
         ui.painter()
             .rect_filled(whole, 0.0, Color32::from_rgb(200, 204, 210));
         ui.painter()
@@ -1337,16 +1964,127 @@ impl App {
                 .iter()
                 .map(|(k, v)| format!("{k} {v:.2} s"))
                 .collect();
-            ui.painter().text(
-                whole.left_bottom() + egui::vec2(10.0, -8.0),
-                egui::Align2::LEFT_BOTTOM,
+            let painter = ui.painter().with_clip_rect(whole);
+            let galley = painter.layout_no_wrap(
                 format!("edit to screen: {}", t.join(", ")),
                 egui::FontId::proportional(12.0),
                 Color32::from_rgb(60, 60, 70),
             );
+            let pos = whole.left_bottom() + egui::vec2(10.0, -8.0 - galley.size().y);
+            backed(&painter, vec![(pos, galley)]);
         }
         if let Some(r) = pin_rect {
             overlay(ui, r, self.pin_lines());
+        }
+        self.show_hover(ui, response, rect, pin_rect);
+    }
+
+    /// Finds what the pointer is over on either view (PF5985): a vertex, an edge or a face,
+    /// as a click there would pick; none while dragging. Found again only when the pointer,
+    /// the camera or the scenes changed since the last frame.
+    fn hover_at(&mut self, response: &egui::Response, rect: egui::Rect, pin: Option<egui::Rect>) {
+        let at = response.hover_pos().filter(|_| !response.dragged());
+        let Some(at) = at else {
+            self.hover = None;
+            return;
+        };
+        let key = (at, self.camera, self.generations);
+        if self.hover.is_some_and(|h| h.key == key) {
+            return;
+        }
+        let on_pin = pin.filter(|r| r.contains(at));
+        let pick = if let Some(r) = on_pin {
+            let eye = self.camera.eye(f64::from(r.width() / r.height().max(1.0)));
+            self.pin_scene()
+                .and_then(|s| pick_at(s, self.pin_verts(), &eye, r, at, self.edges))
+        } else if rect.contains(at) {
+            let eye = self
+                .camera
+                .eye(f64::from(rect.width() / rect.height().max(1.0)));
+            self.scene()
+                .and_then(|s| pick_at(s, &s.verts, &eye, rect, at, self.edges))
+        } else {
+            None
+        };
+        self.hover = Some(Hover {
+            key,
+            pin: on_pin.is_some(),
+            pick,
+        });
+    }
+
+    /// Outlines the hovered edge or vertex on its view and shows its details beside the
+    /// pointer (PF5985): the lines written when the scene was made, nothing computed here.
+    fn show_hover(
+        &self,
+        ui: &egui::Ui,
+        response: egui::Response,
+        rect: egui::Rect,
+        pin: Option<egui::Rect>,
+    ) {
+        let Some(Hover {
+            pin: on_pin,
+            pick: Some(pick),
+            ..
+        }) = self.hover
+        else {
+            return;
+        };
+        let (scene, verts, r) = match (on_pin, pin) {
+            (true, Some(r)) => (self.pin_scene(), self.pin_verts(), r),
+            _ => (
+                self.scene(),
+                self.scene().map_or(&[][..], |s| &s.verts),
+                rect,
+            ),
+        };
+        let Some(scene) = scene else { return };
+        let lines = if on_pin {
+            self.pin_details(pick)
+        } else {
+            details(scene, verts, pick)
+        };
+        let eye = self.camera.eye(f64::from(r.width() / r.height().max(1.0)));
+        let to_screen = |p: [f64; 3]| {
+            eye.project(p).map(|q| {
+                egui::pos2(
+                    r.left() + ((q[0] + 1.0) / 2.0) as f32 * r.width(),
+                    r.top() + ((1.0 - q[1]) / 2.0) as f32 * r.height(),
+                )
+            })
+        };
+        let painter = ui.painter().with_clip_rect(r);
+        let [cr, cg, cb] = HOVERED;
+        let stroke = egui::Stroke::new(3.0, Color32::from_rgb(cr, cg, cb));
+        match pick {
+            Pick::Edge(i) => {
+                if let Some(e) = scene.edges.get(i) {
+                    let pts: Vec<Option<egui::Pos2>> =
+                        e.points.iter().map(|p| to_screen(*p)).collect();
+                    for w in pts.windows(2) {
+                        if let [Some(a), Some(b)] = w {
+                            painter.line_segment([*a, *b], stroke);
+                        }
+                    }
+                }
+            }
+            Pick::Vertex(i) => {
+                if let Some(c) = verts.get(i).and_then(|v| to_screen(v.at)) {
+                    painter.circle_stroke(c, 6.0, stroke);
+                }
+            }
+            Pick::Face(_) => {}
+        }
+        if !lines.is_empty() {
+            response.on_hover_ui_at_pointer(|ui| {
+                let mut it = lines.iter();
+                if let Some(head) = it.next() {
+                    ui.label(RichText::new(head).strong());
+                }
+                for l in it {
+                    ui.label(RichText::new(l).small());
+                }
+            });
         }
     }
 
@@ -1355,7 +2093,7 @@ impl App {
         let grey = Color32::from_rgb(60, 60, 70);
         let red = Color32::from_rgb(200, 40, 40);
         let mut lines = vec![(
-            "solidcore (the pin)".to_string(),
+            format!("solidcore (the pin): {}", self.pin_source.label()),
             Color32::from_rgb(20, 20, 26),
         )];
         if !self.comparable() && crate::pin::local_only() {
@@ -1378,13 +2116,97 @@ impl App {
             if let Some(n) = &s.pin.not_made {
                 lines.push((format!("not made: {n}"), red));
             }
-            if let Err(e) = &s.scene {
+            let shown = match self.pin_source {
+                PinSource::Full => s.view.full.as_ref().err(),
+                PinSource::ScxMesher => s.scene.as_ref().err(),
+            };
+            if let Some(e) = shown {
                 lines.push((e.clone(), grey));
+            }
+            if self.pin_check
+                && let Some(c) = &s.view.check
+            {
+                let agree = match c.verdicts_agree {
+                    Some(true) => "agree",
+                    Some(false) => "DISAGREE",
+                    None => "not both run",
+                };
+                lines.push((format!("scx check of this body: verdicts {agree}"), grey));
             }
             lines.push((format!("standing: {} ({})", s.standing, s.scope()), grey));
         }
         lines
     }
+}
+
+/// What a click at `at` in the view `rect` (seen by `eye`) picks on `scene`: an edge within
+/// 6 pixels where edges are drawn, else the nearest face under the pointer.
+fn pick_at(
+    scene: &Scene,
+    verts: &[crate::scene::VertexInfo],
+    eye: &crate::camera::Eye,
+    rect: egui::Rect,
+    at: egui::Pos2,
+    edges: bool,
+) -> Option<Pick> {
+    let v = [
+        f64::from((at.x - rect.left()) / rect.width()) * 2.0 - 1.0,
+        1.0 - f64::from((at.y - rect.top()) / rect.height()) * 2.0,
+    ];
+    let to_pixels = |q: [f64; 2]| {
+        [
+            (q[0] + 1.0) / 2.0 * f64::from(rect.width()),
+            (1.0 - q[1]) / 2.0 * f64::from(rect.height()),
+        ]
+    };
+    let px = to_pixels(v);
+    let edge = edges
+        .then(|| {
+            scene.pick_edge(px, 6.0, eye.ray(v[0], v[1]), |p| {
+                eye.project(p).map(to_pixels)
+            })
+        })
+        .flatten();
+    let (o, dir) = eye.ray(v[0], v[1]);
+    // a vertex within 7 pixels before an edge, where edges are drawn (PF5985)
+    let vertex = edges
+        .then(|| scene.pick_vertex(verts, px, 7.0, (o, dir), |p| eye.project(p).map(to_pixels)))
+        .flatten();
+    vertex
+        .map(Pick::Vertex)
+        .or_else(|| edge.map(Pick::Edge))
+        .or_else(|| scene.pick_face(o, dir).map(|(f, _)| Pick::Face(f)))
+}
+
+/// What the details say of `pick` on `scene` (PF5985): its kind and id as the lists name it,
+/// then the lines written when the scene was made (`verts`: the vertices a vertex pick
+/// indexes).
+pub fn details(scene: &Scene, verts: &[crate::scene::VertexInfo], pick: Pick) -> Vec<String> {
+    let (head, about) = match pick {
+        Pick::Face(i) => match scene.faces.get(i) {
+            Some(f) => (format!("face {}", f.id), &f.about),
+            None => return Vec::new(),
+        },
+        Pick::Edge(i) => match scene.edges.get(i) {
+            Some(e) => (format!("edge {}", e.id), &e.about),
+            None => return Vec::new(),
+        },
+        Pick::Vertex(i) => match verts.get(i) {
+            Some(v) => (format!("vertex {}", v.id), &v.about),
+            None => return Vec::new(),
+        },
+    };
+    let mut out = vec![head];
+    if about.is_empty() {
+        // a scene from the pin's own mesh: only its id and kind
+        if let Pick::Face(i) = pick
+            && let Some(f) = scene.faces.get(i)
+        {
+            out.push(f.kind.to_string());
+        }
+    }
+    out.extend(about.iter().cloned());
+    out
 }
 
 /// The vertex data for `scene` (none: nothing drawn), `pick` highlighted; faces and edges as
@@ -1465,7 +2287,7 @@ pub fn geometry(
             continue;
         }
         let c = linear(if picked {
-            [255, 30, 30]
+            PICKED
         } else if e.named {
             crate::scene::NAMED
         } else if e.target {
@@ -1484,12 +2306,18 @@ pub fn geometry(
             }
         }
     }
-    // the vertices the error names: a cross of three short strokes, 6% of the scene's size
-    let c = linear(crate::scene::NAMED);
+    // the vertices the error names, and the picked vertex: a cross of three short strokes,
+    // 6% of the scene's size
     let r = s.radius * 0.06;
-    for v in &s.vertices {
+    let picked = match pick {
+        Some(Pick::Vertex(i)) => s.verts.get(i).map(|v| (v.at, PICKED)),
+        _ => None,
+    };
+    let named = s.vertices.iter().map(|v| (v.at, crate::scene::NAMED));
+    for (at, c) in named.chain(picked) {
+        let c = linear(c);
         for axis in 0..3 {
-            let (mut a, mut b) = (v.at, v.at);
+            let (mut a, mut b) = (at, at);
             if let (Some(x), Some(y)) = (a.get_mut(axis), b.get_mut(axis)) {
                 *x -= r;
                 *y += r;
@@ -1523,18 +2351,44 @@ fn iso_lines(s: &Scene, g: &mut Geometry) {
     }
 }
 
-/// Draws `lines` over the top left of `rect`.
+/// The backing under the view's text: the panel's light grey, nearly opaque, so a line stays
+/// legible wherever the body lies under it (row PF5927: orange on the body's grey faces read
+/// as hidden).
+const BACKING: Color32 = Color32::from_rgba_premultiplied(232, 235, 240, 235);
+
+/// The margin between the text and the edge of its backing, points.
+const BACKING_MARGIN: f32 = 4.0;
+
+/// Draws `lines` over the top left of `rect`, on one backing drawn after the 3D view's paint
+/// callback (so above the body), clipped to `rect`.
 fn overlay(ui: &egui::Ui, rect: egui::Rect, lines: Vec<(String, Color32)>) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let font = egui::FontId::proportional(15.0);
     let mut at = rect.left_top() + egui::vec2(10.0, 10.0);
-    for (text, colour) in lines {
-        let r = ui.painter().text(
-            at,
-            egui::Align2::LEFT_TOP,
-            text,
-            egui::FontId::proportional(15.0),
-            colour,
-        );
-        at.y = r.bottom() + 4.0;
+    let placed: Vec<_> = lines
+        .into_iter()
+        .map(|(text, colour)| {
+            let galley = painter.layout_no_wrap(text, font.clone(), colour);
+            let pos = at;
+            at.y += galley.size().y + 4.0;
+            (pos, galley)
+        })
+        .collect();
+    backed(&painter, placed);
+}
+
+/// Draws each galley at its position on one backing that covers them all.
+fn backed(painter: &egui::Painter, placed: Vec<(egui::Pos2, Arc<egui::Galley>)>) {
+    let Some(cover) = placed
+        .iter()
+        .map(|(pos, g)| egui::Rect::from_min_size(*pos, g.size()))
+        .reduce(egui::Rect::union)
+    else {
+        return;
+    };
+    painter.rect_filled(cover.expand(BACKING_MARGIN), 3.0, BACKING);
+    for (pos, galley) in placed {
+        painter.galley(pos, galley, Color32::BLACK);
     }
 }
 
@@ -1610,6 +2464,15 @@ fn report(ui: &mut egui::Ui, scope: Scope, r: &ModeReport) {
     if let Some((a, err)) = r.area {
         ui.label(format!("area {a:.9} (+/- {err:.1e})"));
     }
+    if let Some(c) = &r.nurbs {
+        let words = crate::pin::nurbs_text(Some(&c.json())).unwrap_or_default();
+        let line = format!("NURBS inputs of node {}: {words}", c.node);
+        if c.exact() {
+            ui.label(line);
+        } else {
+            ui.colored_label(Color32::LIGHT_RED, line);
+        }
+    }
     ui.separator();
     list(ui, &format!("{} findings", check_name(scope)), &r.findings);
     if r.undecided > 0 {
@@ -1619,6 +2482,11 @@ fn report(ui: &mut egui::Ui, scope: Scope, r: &ModeReport) {
     list(ui, "other warnings", &r.warnings);
     list(ui, "unmet expectations", &r.unmet);
     ui.label(RichText::new(format!("work {}", r.work)).small());
+}
+
+/// Whether a choice is an off/on switch, drawn as a checkbox.
+fn is_switch(options: &[String]) -> bool {
+    matches!(options, [a, b] if a == "off" && b == "on")
 }
 
 /// The values of `shown` that differ from the current point `now`, as `name=value (now x)`:
@@ -1665,13 +2533,16 @@ impl eframe::App for App {
         for done in self.pins.poll() {
             self.take_pin(done);
         }
+        for e in self.courier.poll() {
+            self.take_errand(e);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_connect();
         egui::Panel::left("case")
             .default_size(280.0)
             .min_size(260.0)
             .show(ui, |ui| self.left(ui));
-        if self.editor.open {
+        if self.editor.open && self.missing.is_none() {
             let edited = self.running.is_some();
             let mut act = None;
             egui::Panel::left("script")
@@ -1692,7 +2563,108 @@ impl eframe::App for App {
             .default_size(340.0)
             .min_size(320.0)
             .show(ui, |ui| self.right(ui));
+        let ctx = ui.ctx().clone();
+        self.report_window(&ctx);
         egui::CentralPanel::no_frame().show(ui, |ui| self.view(ui));
+    }
+}
+
+/// The Report window's form: what was captured (read-only), the description and which
+/// parameters matter.
+fn report_form(ui: &mut egui::Ui, c: &crate::report::Capture, d: &mut crate::report::Draft) {
+    ui.label(format!(
+        "{} (script {}), {}, {}, release {}",
+        c.case,
+        c.mark,
+        c.mode.name(),
+        c.scope.map_or("not checked", check_name),
+        RELEASE
+    ));
+    let side = |key: &str| {
+        let n = c.comparison.get(key);
+        let t = |k: &str| {
+            n.and_then(|n| n.get(k))
+                .and_then(scx_lab::json::Json::text)
+                .unwrap_or("")
+                .to_string()
+        };
+        match n {
+            Some(_) => format!("{} {}", t("outcome"), t("not_made")),
+            None => c
+                .comparison
+                .get("error")
+                .and_then(scx_lab::json::Json::text)
+                .unwrap_or("no comparison")
+                .to_string(),
+        }
+    };
+    ui.label(format!("scx: {}", side("scx")));
+    ui.label(format!("solidcore: {}", side("pin")));
+    if let Some(s) = c
+        .comparison
+        .get("standing")
+        .and_then(scx_lab::json::Json::text)
+    {
+        ui.label(format!("standing: {s}"));
+    }
+    if let Some(f) = &c.scx_failed {
+        ui.colored_label(Color32::LIGHT_RED, f);
+    }
+    ui.label(RichText::new("What is wrong?").strong());
+    ui.add(
+        egui::TextEdit::multiline(&mut d.description)
+            .hint_text("what you expected and what you see")
+            .char_limit(crate::report::DESCRIPTION_MOST)
+            .desired_rows(4)
+            .desired_width(f32::INFINITY),
+    );
+    ui.label(RichText::new("Parameters that matter (optional range note)").strong());
+    egui::Grid::new("matter").num_columns(2).show(ui, |ui| {
+        for (k, (on, note)) in &mut d.matter {
+            let v = c.point.get(k).map_or_else(String::new, |v| match v {
+                Value::Num(x) => x.to_string(),
+                Value::Text(t) => t.clone(),
+            });
+            ui.checkbox(on, format!("{k} = {v}"));
+            ui.add_enabled(
+                *on,
+                egui::TextEdit::singleline(note)
+                    .hint_text("e.g. fails from 2.5 up")
+                    .char_limit(crate::report::NOTE_MOST)
+                    .desired_width(200.0),
+            );
+            ui.end_row();
+        }
+    });
+}
+
+/// The reports' statuses as the server listed them.
+fn statuses(ui: &mut egui::Ui, l: Option<&Result<Vec<crate::report::Status>, String>>) {
+    match l {
+        None => {
+            ui.label(RichText::new("asking...").italics());
+        }
+        Some(Err(e)) => {
+            ui.colored_label(Color32::LIGHT_RED, e);
+        }
+        Some(Ok(l)) if l.is_empty() => {
+            ui.label("none yet");
+        }
+        Some(Ok(l)) => {
+            egui::ScrollArea::vertical()
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("reports").striped(true).show(ui, |ui| {
+                        for r in l {
+                            ui.label(RichText::new(&r.id).monospace().small())
+                                .on_hover_text(&r.summary);
+                            ui.label(&r.case);
+                            ui.label(r.line());
+                            ui.end_row();
+                        }
+                    });
+                });
+        }
     }
 }
 
@@ -1713,5 +2685,66 @@ mod tests {
     #[test]
     fn the_viewer_opens_in_sample_mode() {
         assert_eq!(START_MODE, Mode::Sample);
+    }
+
+    /// The shapes `overlay` paints over a 400 x 300 view, one headless frame.
+    fn painted(lines: &[(String, Color32)]) -> Vec<egui::Shape> {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(50.0, 40.0), egui::vec2(400.0, 300.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            overlay(ui, rect, lines.to_vec());
+        });
+        // no renderer here: the font atlas upload is dropped on purpose
+        out.textures_delta.clear();
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    #[test]
+    fn the_view_text_lies_on_a_backing_drawn_before_it() {
+        // PF5927: the outcome line and the "shown: older value" label over the body. The
+        // backing is painted first, then every line inside it, all after anything painted
+        // before the call (the 3D view's callback), so the body never shows through the text.
+        let shapes = painted(&[
+            ("scx".to_string(), Color32::BLACK),
+            (
+                "shown: w=7.700 (now 9.000)".to_string(),
+                Color32::from_rgb(170, 110, 20),
+            ),
+        ]);
+        let backing = shapes
+            .iter()
+            .position(|s| matches!(s, egui::Shape::Rect(r) if r.fill == BACKING))
+            .expect("a backing");
+        let egui::Shape::Rect(cover) = &shapes[backing] else {
+            unreachable!()
+        };
+        let texts: Vec<(usize, egui::Rect)> = shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                egui::Shape::Text(t) => Some((i, t.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 2);
+        for (i, r) in texts {
+            assert!(i > backing, "text {i} painted before its backing {backing}");
+            assert!(
+                cover.rect.contains_rect(r),
+                "{r:?} outside {:?}",
+                cover.rect
+            );
+        }
+        // nearly opaque: the body's colours hardly reach the text
+        assert!(BACKING.a() >= 220);
+    }
+
+    #[test]
+    fn no_lines_no_backing() {
+        assert!(!painted(&[]).iter().any(|s| match s {
+            egui::Shape::Rect(r) => r.fill == BACKING,
+            egui::Shape::Text(_) => true,
+            _ => false,
+        }));
     }
 }

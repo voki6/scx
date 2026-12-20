@@ -272,10 +272,26 @@ pub fn save<'a>(
     if let Some(why) = save_refusal(name, taken) {
         return Err(why);
     }
+    write(dir, name, "rhai", source)
+}
+
+/// Writes `text` as `dir/name.ext` (the folder made if missing): written beside, then moved
+/// over, so a failed write never leaves half a file.
+///
+/// # Errors
+///
+/// Where the file cannot be written.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write(
+    dir: &std::path::Path,
+    name: &str,
+    ext: &str,
+    text: &str,
+) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = dir.join(format!("{name}.rhai"));
-    let part = dir.join(format!(".{name}.rhai.part"));
-    std::fs::write(&part, source).map_err(|e| format!("{}: {e}", part.display()))?;
+    let path = dir.join(format!("{name}.{ext}"));
+    let part = dir.join(format!(".{name}.{ext}.part"));
+    std::fs::write(&part, text).map_err(|e| format!("{}: {e}", part.display()))?;
     std::fs::rename(&part, &path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
 }

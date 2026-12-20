@@ -117,6 +117,20 @@ pub(crate) fn clear_of_bends(
                     })?;
                 }
             }
+            // a helix bends everywhere alike, about the radius (r^2 + c^2) / r, toward its axis
+            PathSeg::Helix { a, .. } => {
+                let (radius, toward) = helix_bend(seg);
+                most.push(1.0 / radius * (1.0 + gamma(8)));
+                if radius.is_nan() || radius - reach <= zone {
+                    tight(Fold {
+                        piece: i,
+                        radius,
+                        reach,
+                        at: a,
+                        toward,
+                    })?;
+                }
+            }
             PathSeg::Bezier(b) => {
                 let curve = curve_of(&b).ok_or(PathCause::Interval)?;
                 // a quarter of the zone, as a radius at the limit
@@ -172,6 +186,10 @@ pub(crate) fn tight_at_a_start(segs: &[PathSeg], reach: f64, zone: f64) -> Optio
                 .map(|k| (d - k.as_vec() * k.as_vec().dot(d)).length())
                 .is_some_and(|radius| radius - reach <= zone)
         }
+        PathSeg::Helix { .. } => {
+            let radius = helix_bend(seg).0;
+            radius.is_nan() || radius - reach <= zone
+        }
         PathSeg::Bezier(b) => curve_of(&b).is_some_and(|curve| {
             let [d1, d2] = curve.jet::<2>(0.0, Approach::Above).d;
             {
@@ -180,6 +198,34 @@ pub(crate) fn tight_at_a_start(segs: &[PathSeg], reach: f64, zone: f64) -> Optio
             }
         }),
     })
+}
+
+/// A helix's radius of curvature, `(r^2 + c^2) / r` for radius r and rise c per radian (the
+/// same all along it), and the unit direction it bends toward at its start (square to the
+/// axis, toward it); NaN for a segment that is not a helix or has no axis or radius.
+fn helix_bend(seg: &PathSeg) -> (f64, Option<Vec3>) {
+    let PathSeg::Helix {
+        a,
+        centre,
+        axis,
+        rise,
+        ..
+    } = *seg
+    else {
+        return (f64::NAN, None);
+    };
+    let Some(k) = axis.normalized().map(UnitVec3::as_vec) else {
+        return (f64::NAN, None);
+    };
+    let d = a - centre;
+    let off = d - k * k.dot(d);
+    let r = off.length();
+    let radius = if r > 0.0 {
+        (r * r + rise * rise) / r
+    } else {
+        f64::NAN
+    };
+    (radius, (-off).normalized().map(UnitVec3::as_vec))
 }
 
 /// The span as a curve on `[0, 1]`: one Bezier piece of its degree, rational with its weights.
@@ -209,6 +255,20 @@ pub(crate) fn one_plane(segs: &[PathSeg]) -> Option<UnitVec3> {
             PathSeg::Arc {
                 a, centre, axis, ..
             } => {
+                pts.extend([a, centre, seg.end()]);
+                axes.push(axis);
+            }
+            // a helix that rises leaves every plane; one that does not is an arc
+            PathSeg::Helix {
+                a,
+                centre,
+                axis,
+                rise,
+                ..
+            } => {
+                if rise != 0.0 {
+                    return None;
+                }
                 pts.extend([a, centre, seg.end()]);
                 axes.push(axis);
             }

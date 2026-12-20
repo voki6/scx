@@ -316,11 +316,10 @@ impl<const D: usize> NurbsSurface<D> {
     /// This surface and `other` joined along `axis`: `other`'s start along `axis` placed at
     /// this surface's end, the two boundary lines across averaged into one, and the joint
     /// knot then removed as often as `tolerance` allows (the pin's `srf_tool::join`). The two
-    /// must share their knot vector across `axis` (the pin asks for equal net sizes and
-    /// degrees there and takes the first surface's knots, which moves the second surface
-    /// off itself where they differ, `bug:surface-join-ignores-second-knots-across`); a
-    /// rational and a polynomial surface join as rational, and the lower degree along `axis`
-    /// is raised. The result's
+    /// must run over one interval across `axis`; knots there that differ between them are
+    /// merged first, by insertion, which moves neither (the pin's #33811; before it the pin
+    /// put the second piece's rows on the first's knots); a rational and a polynomial surface
+    /// join as rational, and the lower degree along `axis` is raised. The result's
     /// `bound` is how far it is from the two pieces: the move the averaging makes to each
     /// boundary line, certified, plus what the removal moved; the removal takes only what
     /// `tolerance` leaves past the averaging (the pin gives the removal the whole tolerance
@@ -329,8 +328,9 @@ impl<const D: usize> NurbsSurface<D> {
     /// # Errors
     ///
     /// [`NurbsSurfaceError::Tolerance`] for a `tolerance` that is negative or not finite;
-    /// [`NurbsSurfaceError::LinesUnpaired`] for knot vectors across `axis` that differ;
-    /// those of [`NurbsSurface::elevate`]; [`NurbsSurfaceError::Edit`] where the shifted knots
+    /// [`NurbsSurfaceError::LinesUnpaired`] for knot vectors across `axis` over other
+    /// intervals; those of the knot merge across and of [`NurbsSurface::elevate`];
+    /// [`NurbsSurfaceError::Edit`] where the shifted knots
     /// of `other` do not continue this surface's; [`NurbsSurfaceError::Deviation`] where the
     /// averaging cannot be bounded.
     pub fn joined(
@@ -352,10 +352,11 @@ impl<const D: usize> NurbsSurface<D> {
             });
         }
         let u = ParamAxis::U;
-        if self.knot_vector(ParamAxis::V) != other.knot_vector(ParamAxis::V) {
+        if self.knot_vector(ParamAxis::V).ends() != other.knot_vector(ParamAxis::V).ends() {
             return Err(NurbsSurfaceError::LinesUnpaired { axis: u });
         }
-        // With one knot vector across, this only makes both rational when either is.
+        // Over one interval across, this merges the knots there (and the degrees), and makes
+        // both rational when either is: neither surface moves (#33811).
         let pair = CompatibleSurfaces::from_surfaces(ParamAxis::V, &[self.clone(), other.clone()])?;
         let mut pair = pair.into_surfaces().into_iter();
         let (Some(a), Some(b)) = (pair.next(), pair.next()) else {

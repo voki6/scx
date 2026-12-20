@@ -181,11 +181,28 @@ impl<'a> Track<'a> {
         self.dense.iter().step_by(step.max(1)).map(|(_, p)| *p)
     }
 
+    /// The edge's curve and interval; `None` for a collapsed edge.
+    #[must_use]
+    pub fn span(&self) -> Option<(&'a Curve, f64, f64)> {
+        match self.shape {
+            Shape::Curve { curve, lo, hi } => Some((curve, lo, hi)),
+            Shape::Point(_) => None,
+        }
+    }
+
     /// The sampled distance from `p` to the edge (diagnostic): the nearest dense point,
     /// then a golden-section search over the dense intervals either side of it.
     fn sampled_distance(&self, p: Point3) -> f64 {
+        self.sampled_foot(p).1
+    }
+
+    /// The parameter of the edge's point nearest `p` and their distance, sampled as
+    /// [`Track::sampled_distance`] finds it: it only chooses where to look (a piece's end
+    /// for [`crate::split`]), never a verdict. A collapsed edge's parameter is 0.
+    #[must_use]
+    pub fn sampled_foot(&self, p: Point3) -> (f64, f64) {
         let (curve, lo, hi) = match self.shape {
-            Shape::Point(q) => return (q - p).length(),
+            Shape::Point(q) => return (0.0, (q - p).length()),
             Shape::Curve { curve, lo, hi } => (curve, lo, hi),
         };
         let d = |t: f64| (curve.point(t) - p).length();
@@ -196,7 +213,7 @@ impl<'a> Track<'a> {
             .map(|(k, (_, q))| (k, (*q - p).length()))
             .min_by(|a, b| a.1.total_cmp(&b.1))
         else {
-            return f64::INFINITY;
+            return (lo, f64::INFINITY);
         };
         let at = |k: usize| self.dense.get(k).map_or(lo, |x| x.0);
         let (mut a, mut b) = (
@@ -221,7 +238,10 @@ impl<'a> Track<'a> {
                 fe = d(e);
             }
         }
-        fc.min(fe).min(d(at(k)))
+        [(c, fc), (e, fe), (at(k), d(at(k)))]
+            .into_iter()
+            .min_by(|x, y| x.1.total_cmp(&y.1))
+            .unwrap_or((lo, f64::INFINITY))
     }
 
     /// The sampled two-sided distance between this edge and `other` (diagnostic only:

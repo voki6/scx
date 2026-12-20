@@ -41,5 +41,6 @@ pub use point_path::{
 };
 pub use project::{ProjectCause, Projection, project_onto_face};
 pub use space_path::{
-    ArcTable, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, PathSeg, SpaceBezier, catmull_rom,
+    ArcTable, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, MAX_SPAN_CHORDS, MAX_TURN_CHORDS, MIN_CHORD_TURN,
+    PathSeg, SpaceBezier, catmull_rom,
 };

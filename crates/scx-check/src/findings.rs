@@ -581,6 +581,16 @@ pub enum Finding {
     },
 }
 
+impl Finding {
+    /// The entities the finding is at: the first it names, and the second where it names
+    /// two (a pair of faces, an edge and its face, ...), as the findings are sorted by.
+    #[must_use]
+    pub fn sites(&self) -> (Entity, Option<Entity>) {
+        let (_, first, second, _, _) = gaps::finding_key(self);
+        (first, second)
+    }
+}
+
 /// Why an edge curve's shape is undecided ([`Undecided::CurveShape`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]

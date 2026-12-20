@@ -8,10 +8,11 @@
 use std::fmt::Write as _;
 
 use scx_brep::{EdgeId, Entity, FaceId, RegionId, ShellId, VertexId};
+use scx_lab::nurbs::{Conversion, Converted};
 use scx_lab::run::{ModeReport, NotMade, Outcome, Scope};
 use scx_lab::{Mode, Point, Value};
 
-use crate::scene::{EdgeInfo, FaceInfo, Scene, VertexMark};
+use crate::scene::{EdgeInfo, FaceInfo, Scene, VertexInfo, VertexMark};
 
 /// A check asked of the worker: the request's number, the scope, the case (by its index in
 /// [`crate::CASES`]), the mode and the point.
@@ -191,6 +192,25 @@ pub fn report_text(seq: u64, scope: Scope, r: &ModeReport) -> String {
             _ = writeln!(s, "{tag}\t{}", esc(x));
         }
     }
+    // the NURBS switch's conversion (PF5895): its node and error, then each input and its
+    // faces not converted exactly
+    if let Some(c) = &r.nurbs {
+        let error = c
+            .error
+            .as_deref()
+            .map_or_else(|| "-".to_string(), |e| format!("+{}", esc(e)));
+        _ = writeln!(s, "nurbs\t{}\t{error}", c.node);
+        for i in &c.inputs {
+            _ = writeln!(
+                s,
+                "nurbs_input\t{}\t{}\t{}\t{}\t{}\t{}",
+                i.node, i.faces, i.exact, i.already, i.edges, i.curves_left
+            );
+            for (f, why) in &i.inexact {
+                _ = writeln!(s, "nurbs_inexact\t{}\t{}", esc(f), esc(why));
+            }
+        }
+    }
     s
 }
 
@@ -219,6 +239,7 @@ pub fn report_of(text: &str) -> Option<(u64, Scope, ModeReport)> {
         warnings: Vec::new(),
         unmet: Vec::new(),
         work: 0,
+        nurbs: None,
     };
     for l in lines {
         let f: Vec<&str> = l.split('\t').collect();
@@ -251,6 +272,40 @@ pub fn report_of(text: &str) -> Option<(u64, Scope, ModeReport)> {
             ["owed", x] => r.owed.push(unesc(x)),
             ["warning", x] => r.warnings.push(unesc(x)),
             ["unmet", x] => r.unmet.push(unesc(x)),
+            ["nurbs", node, error] => {
+                r.nurbs = Some(Conversion {
+                    node: node.parse().ok()?,
+                    inputs: Vec::new(),
+                    error: error.strip_prefix('+').map(unesc),
+                });
+            }
+            [
+                "nurbs_input",
+                node,
+                faces,
+                exact,
+                already,
+                edges,
+                curves_left,
+            ] => {
+                r.nurbs.as_mut()?.inputs.push(Converted {
+                    node: node.parse().ok()?,
+                    faces: faces.parse().ok()?,
+                    exact: exact.parse().ok()?,
+                    already: already.parse().ok()?,
+                    inexact: Vec::new(),
+                    edges: edges.parse().ok()?,
+                    curves_left: curves_left.parse().ok()?,
+                });
+            }
+            ["nurbs_inexact", face, why] => {
+                r.nurbs
+                    .as_mut()?
+                    .inputs
+                    .last_mut()?
+                    .inexact
+                    .push((unesc(face), unesc(why)));
+            }
             _ => return None,
         }
     }
@@ -283,6 +338,16 @@ fn kind_of(s: &str) -> &'static str {
         .find(|k| **k == s)
         .copied()
         .unwrap_or("other")
+}
+
+/// The details' lines, written joined by newlines and escaped (none: empty).
+fn lines_of(s: &str) -> Vec<String> {
+    let s = unesc(s);
+    if s.is_empty() {
+        Vec::new()
+    } else {
+        s.split('\n').map(str::to_string).collect()
+    }
 }
 
 fn nums(xs: impl IntoIterator<Item = f64>) -> String {
@@ -392,23 +457,25 @@ pub fn shown_text(
             for f in &sc.faces {
                 _ = writeln!(
                     s,
-                    "face\t{}\t{}\t{}\t{}",
+                    "face\t{}\t{}\t{}\t{}\t{}",
                     esc(&f.id),
                     f.kind,
                     rgb(f.tint),
-                    u8::from(f.named)
+                    u8::from(f.named),
+                    esc(&f.about.join("\n"))
                 );
             }
             for e in &sc.edges {
                 _ = writeln!(
                     s,
-                    "edge\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "edge\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     esc(&e.id),
                     e.kind,
                     u8::from(e.target),
                     u8::from(e.differs),
                     u8::from(e.named),
-                    nums(e.points.iter().flatten().copied())
+                    nums(e.points.iter().flatten().copied()),
+                    esc(&e.about.join("\n"))
                 );
             }
             for u in &sc.unmeshed {
@@ -416,6 +483,15 @@ pub fn shown_text(
             }
             for v in &sc.vertices {
                 _ = writeln!(s, "vertex\t{}\t{}", esc(&v.id), nums(v.at));
+            }
+            for v in &sc.verts {
+                _ = writeln!(
+                    s,
+                    "vert\t{}\t{}\t{}",
+                    esc(&v.id),
+                    nums(v.at),
+                    esc(&v.about.join("\n"))
+                );
             }
         }
     }
@@ -484,20 +560,29 @@ pub fn shown_of(text: &str) -> Option<ShownWire> {
                     .map(|t| [[t[0], t[1]], [t[2], t[3]]])
                     .collect();
             }
-            ["face", id, kind, tint, named] => sc.faces.push(FaceInfo {
+            ["face", id, kind, tint, named, about] => sc.faces.push(FaceInfo {
                 id: unesc(id),
                 kind: kind_of(kind),
                 tint: rgb_of(tint),
                 named: *named == "1",
+                about: lines_of(about),
             }),
-            ["edge", id, kind, target, differs, named, points] => sc.edges.push(EdgeInfo {
+            ["edge", id, kind, target, differs, named, points, about] => {
+                sc.edges.push(EdgeInfo {
+                    id: unesc(id),
+                    kind: kind_of(kind),
+                    points: triples(&nums_of(points)?)?,
+                    target: *target == "1",
+                    differs: *differs == "1",
+                    unresolved: false,
+                    named: *named == "1",
+                    about: lines_of(about),
+                });
+            }
+            ["vert", id, at, about] => sc.verts.push(VertexInfo {
                 id: unesc(id),
-                kind: kind_of(kind),
-                points: triples(&nums_of(points)?)?,
-                target: *target == "1",
-                differs: *differs == "1",
-                unresolved: false,
-                named: *named == "1",
+                at: <[f64; 3]>::try_from(nums_of(at)?.as_slice()).ok()?,
+                about: lines_of(about),
             }),
             ["unmeshed", u] => sc.unmeshed.push(unesc(u)),
             ["vertex", id, at] => sc.vertices.push(VertexMark {
@@ -532,6 +617,50 @@ pub fn failed_of(text: &str) -> Option<(Option<u64>, String)> {
         ["failed", seq, why] => Some((seq.parse().ok(), unesc(why))),
         _ => None,
     }
+}
+
+/// The ask as a comparison message (PF5889): the case at the point built on scx and on the
+/// pinned solidcore in the worker ([`crate::pin::local_line`]), its scope unused (the
+/// comparison checks scx's side at Feature, as [`crate::pin::arguments`] asks).
+pub fn pin_text(a: &Ask) -> String {
+    tagged("pin", a)
+}
+
+/// The comparison ask a message carries.
+pub fn pin_of(text: &str) -> Option<Ask> {
+    ask_tagged("pin", text)
+}
+
+/// A comparison's answer as a message: the ask's number, then scx-lab-pin's JSON line as it
+/// is and its timing line (a JSON line holds no raw newline).
+pub fn compared_text(seq: u64, line: &str, timing: &str) -> String {
+    format!(
+        "compared\t{seq}\n{}\n{}\n",
+        line.trim_end(),
+        timing.trim_end()
+    )
+}
+
+/// The ask's number, the comparison's JSON line and its timing line a comparison message
+/// carries.
+pub fn compared_of(text: &str) -> Option<(u64, &str, &str)> {
+    let mut lines = text.split_terminator('\n');
+    let seq = lines.next()?.strip_prefix("compared\t")?.parse().ok()?;
+    let line = lines.next()?;
+    Some((seq, line, lines.next().unwrap_or("")))
+}
+
+/// A worker's answer with the seconds its work took, measured where it ran (the worker's
+/// own clock, [`crate::clock`]): shown in the details panel, never part of the answer.
+pub fn timed_text(took: f64, answer: &str) -> String {
+    format!("took\t{}\n{answer}", num(took))
+}
+
+/// The seconds an answer says its work took (where it says) and the answer itself.
+pub fn untimed(text: &str) -> (Option<f64>, &str) {
+    text.split_once('\n')
+        .and_then(|(head, rest)| Some((num_of(head.strip_prefix("took\t")?)?, rest)))
+        .map_or((None, text), |(t, rest)| (Some(t), rest))
 }
 
 #[cfg(test)]
@@ -588,6 +717,19 @@ mod tests {
             warnings: Vec::new(),
             unmet: vec!["3: 5 faces, expected 6".into()],
             work: 7066,
+            nurbs: Some(Conversion {
+                node: 3,
+                inputs: vec![Converted {
+                    node: 2,
+                    faces: 7,
+                    exact: 5,
+                    already: 1,
+                    inexact: vec![("4".into(), "kept: a\tsweep".into())],
+                    edges: 15,
+                    curves_left: 15,
+                }],
+                error: Some("-node 2: x".into()),
+            }),
         };
         let back = report_of(&report_text(9, Scope::Full, &r));
         assert_eq!(back, Some((9, Scope::Full, r)));

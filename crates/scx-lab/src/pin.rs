@@ -353,7 +353,7 @@ impl Comparison {
 
 /// A maximum matching of `n` left items to right items over `adj` (each left item's
 /// candidates), by augmenting paths: the right item each left one is paired with.
-fn matching(adj: &[Vec<usize>], right: usize) -> Vec<Option<usize>> {
+pub(crate) fn matching(adj: &[Vec<usize>], right: usize) -> Vec<Option<usize>> {
     fn augment(
         u: usize,
         adj: &[Vec<usize>],

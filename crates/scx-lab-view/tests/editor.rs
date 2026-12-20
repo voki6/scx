@@ -90,7 +90,7 @@ let k = choice(\"k\", \"a\", [\"a\", \"b\"]);
 let gone = param(\"gone\", 1.0, #{ min: 0.0, max: 2.0, unit: \"mm\" });
 ";
     // w's range still holds 8; h's no longer holds 4.5; k becomes a number; gone is gone;
-    // fresh is new
+    // fresh is new; the standard nurbs switch is every script's
     let after = "describe(\"x\", \"y\");
 let w = param(\"w\", 4.0, #{ min: 2.0, max: 9.0, unit: \"mm\" });
 let h = param(\"h\", 2.0, #{ min: 1.0, max: 4.0, unit: \"mm\" });
@@ -107,6 +107,7 @@ let fresh = choice(\"fresh\", \"p\", [\"p\", \"q\"]);
         ("k", Value::Num(1.0)),
         ("fresh", Value::Text("p".into())),
         ("w", Value::Num(8.0)),
+        ("nurbs", Value::Text("off".into())),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))

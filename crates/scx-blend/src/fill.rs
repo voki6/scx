@@ -277,6 +277,15 @@ pub enum FillError {
         /// Why.
         why: crate::rolling_corner::RollingBallWhy,
     },
+    /// The setback corner was asked ([`crate::CornerChoice::Setback`], row `PF5890`, Brett
+    /// D85 12-19) at a corner of rounds it does not set back ([`crate::SetbackStyleWhy`]):
+    /// refused by name (`setback_unsupported`), never built by `Auto`'s route in its place.
+    Setback {
+        /// The corner's vertex.
+        vertex: scx_brep::VertexId,
+        /// Why.
+        why: crate::SetbackStyleWhy,
+    },
 }
 
 /// Which fill certificate refused asked setbacks as too short
@@ -307,6 +316,7 @@ impl FillError {
             | Self::SetbackUncertifiedWithinRails { .. }
             | Self::LawNotG1 { .. } => ErrorKind::Refused,
             Self::RollingBall { why, .. } => why.kind(),
+            Self::Setback { why, .. } => why.kind(),
             Self::BelowG2 { .. } | Self::UnlikeSections { .. } | Self::TangentOnly { .. } => {
                 ErrorKind::Unsupported
             }
@@ -332,6 +342,7 @@ impl FillError {
             }
             Self::LawNotG1 { .. } => "setback_fill_law_not_g1",
             Self::RollingBall { why, .. } => why.name(),
+            Self::Setback { .. } => "setback_unsupported",
         }
     }
 }
@@ -389,6 +400,7 @@ impl core::fmt::Display for FillError {
                 "setback fill: the law rounds' corner fill is not proved tangent along every side"
             ),
             Self::RollingBall { why, .. } => write!(f, "rolling-ball corner: {why}"),
+            Self::Setback { why, .. } => write!(f, "setback corner: {why}"),
         }
     }
 }
@@ -1715,7 +1727,9 @@ impl scx_brep::Located for FillError {
                 edge.loci()
             }
             Self::Curved(c0) => c0.loci(),
-            Self::LawNotG1 { vertex } | Self::RollingBall { vertex, .. } => vertex.loci(),
+            Self::LawNotG1 { vertex }
+            | Self::RollingBall { vertex, .. }
+            | Self::Setback { vertex, .. } => vertex.loci(),
             Self::Planar(..)
             | Self::SetbackTooShort { .. }
             | Self::SetbackUncertifiedWithinRails { .. } => Vec::new(),

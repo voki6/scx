@@ -5967,35 +5967,49 @@ fn shadow_distance(
 /// The certified Bézier patches of `n` over `b` as hulls: one for each knot-span rectangle
 /// that meets `b` in a rectangle, clipped to `b` ([`scx_nurbs_surface::bezier::patch_on`]);
 /// `None` where none does or one cannot be read.
-pub(super) fn hulls_over(
+fn hulls_over(
     n: &scx_nurbs_surface::NurbsSurface<3>,
     b: Extent2d,
 ) -> Option<Vec<scx_nurbs_surface::hull::Hull>> {
-    let spans = |axis: ParamAxis, a: f64, z: f64| -> Vec<(usize, f64, f64)> {
-        let t = n.knots(axis);
-        t.windows(2)
-            .enumerate()
-            .filter_map(|(i, w)| {
-                let [t0, t1] = *w.first_chunk::<2>()?;
-                let (lo, hi) = (a.max(t0), z.min(t1));
-                (lo < hi).then_some((i, lo, hi))
-            })
-            .collect()
-    };
     let mut out = Vec::new();
-    for (su, u0, u1) in spans(ParamAxis::U, b.x_min(), b.x_max()) {
-        for &(sv, v0, v1) in &spans(ParamAxis::V, b.y_min(), b.y_max()) {
-            let patch = scx_nurbs_surface::bezier::patch_on(
-                n,
-                su,
-                sv,
-                Point2::new(u0, v0),
-                Point2::new(u1, v1),
-            )?;
-            out.push(scx_nurbs_surface::hull::Hull::of(&patch, 0.0)?);
+    for u in spans_in(n, ParamAxis::U, b.x_min(), b.x_max()) {
+        for v in spans_in(n, ParamAxis::V, b.y_min(), b.y_max()) {
+            out.push(hull_on(n, u, v)?);
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// Positive spans clipped to the interval, with their knot indices. Seek
+/// straight to the first possible span, including after a repeated knot.
+pub(super) fn spans_in(
+    n: &scx_nurbs_surface::NurbsSurface<3>,
+    axis: ParamAxis,
+    a: f64,
+    z: f64,
+) -> impl Iterator<Item = (usize, f64, f64)> + '_ {
+    let knots = n.knots(axis);
+    let start = knots.partition_point(|&t| t <= a).saturating_sub(1);
+    knots
+        .windows(2)
+        .enumerate()
+        .skip(start)
+        .map_while(move |(i, w)| {
+            let &[t0, t1] = w.first_chunk::<2>()?;
+            (t0 < z).then_some((i, a.max(t0), z.min(t1)))
+        })
+        .filter(|&(_, lo, hi)| lo < hi)
+}
+
+/// One clipped knot rectangle from [`spans_in`].
+pub(super) fn hull_on(
+    n: &scx_nurbs_surface::NurbsSurface<3>,
+    (su, u0, u1): (usize, f64, f64),
+    (sv, v0, v1): (usize, f64, f64),
+) -> Option<scx_nurbs_surface::hull::Hull> {
+    let patch =
+        scx_nurbs_surface::bezier::patch_on(n, su, sv, Point2::new(u0, v0), Point2::new(u1, v1))?;
+    scx_nurbs_surface::hull::Hull::of(&patch, 0.0)
 }
 
 /// An upper bound on the distance from every point of the convex hull of `pts` to a curve on
