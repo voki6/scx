@@ -67,8 +67,11 @@ impl Brep {
         }
     }
 
-    /// Whether its closed shells' sides hold, checked or carried (the `oriented` field).
-    pub(crate) const fn sides_hold(&self) -> bool {
+    /// Whether the closed shells' sides were checked by [`Draft::finish`]
+    /// or carried from such bodies by [`Draft::finish_sides_carried`].
+    /// False means the orientation is unknown, as after [`Draft::finish_unoriented`].
+    #[must_use]
+    pub const fn sides_hold(&self) -> bool {
         self.oriented
     }
 

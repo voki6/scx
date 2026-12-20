@@ -698,6 +698,47 @@ impl Draft {
     /// a procedural revolution under a map that is not a similarity (`map_not_similar`,
     /// unsupported).
     pub fn transform(&mut self, a: &Affine, doc: &Document) -> Result<()> {
+        self.transform_records(a, *doc, |_| true)
+    }
+
+    /// Translate the given faces and their bounding edges and vertices once.
+    /// As with other draft writes, the caller must reconnect the rest of the
+    /// body before finishing. In particular, remake the uses of shared edges
+    /// on the stationary surfaces and retrim edges ending on moved vertices.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::transform`]. Only live faces in the selection are moved.
+    pub fn translate_patch(
+        &mut self,
+        faces: &BTreeSet<FaceId>,
+        delta: Vec3,
+        doc: &Document,
+    ) -> Result<()> {
+        let mut selected = BTreeSet::new();
+        for &id in faces {
+            let Some(f) = self.face(id) else { continue };
+            selected.insert(Entity::Face(id));
+            for u in f.uses() {
+                let edge = u.record().edge;
+                if selected.insert(Entity::Edge(edge))
+                    && let Some(e) = self.edge(edge)
+                {
+                    selected.extend(e.ends().map(Entity::Vertex));
+                }
+            }
+        }
+        self.transform_records(&Affine::translation(delta), *doc, |id| {
+            selected.contains(&id)
+        })
+    }
+
+    fn transform_records(
+        &mut self,
+        a: &Affine,
+        doc: Document,
+        take: impl Fn(Entity) -> bool,
+    ) -> Result<()> {
         if *a == Affine::IDENTITY {
             return Ok(());
         }
@@ -741,6 +782,7 @@ impl Draft {
             .t
             .vertices
             .iter()
+            .filter(|(id, _)| take((*id).into()))
             .map(|(id, v)| {
                 let overflow = || TransformError::Overflow { entity: id.into() };
                 let point = a.apply(v.point);
@@ -764,6 +806,7 @@ impl Draft {
             .t
             .edges
             .iter()
+            .filter(|(id, _)| take((*id).into()))
             .map(|(id, g)| {
                 let overflow = || TransformError::Overflow { entity: id.into() };
                 let (shape, shift) = match &g.shape {
@@ -823,6 +866,7 @@ impl Draft {
             .t
             .faces
             .iter()
+            .filter(|(id, _)| take((*id).into()))
             .map(|(id, f)| {
                 // A surface of revolution under a map that is not a similarity: its exact
                 // NURBS image over the box of its uses, in the same uv (module docs, Refit).

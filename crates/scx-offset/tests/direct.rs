@@ -2067,6 +2067,21 @@ fn a_mixed_rim_moves_and_keeps_its_corner_rounds() {
     let cap = top(&b);
     for dz in [-2., 3.] {
         let moved = direct::move_faces(&b, &[cap], Motion::Offset(mm(dz)), cx).unwrap();
+        // The entire lower rim and cap stay in their original records.
+        let delta = moved.body.changed_since(&b).unwrap();
+        assert_eq!(delta.faces.len(), 33);
+        for f in b.faces().filter(|f| f.bounding_box().unwrap().z_max() < 0.) {
+            assert!(std::ptr::eq(
+                f.record(),
+                moved.body.face(f.id()).unwrap().record()
+            ));
+        }
+        let bytes = scx_record::encode(&moved.body).unwrap();
+        let saved = scx_record::decode(&bytes, &d, scx_record::Limits::default()).unwrap();
+        let back =
+            direct::move_faces(&saved, &[cap], Motion::Translate(Vec3::Z * -dz), cx).unwrap();
+        assert_eq!(back.body.changed_since(&saved).unwrap().faces.len(), 33);
+        assert!((valid(&back.body, cx) - valid(&b, cx)).abs() < 1e-6);
         let other = rounded_steps(20. + dz, None, cx);
         assert_eq!(moved.body.faces().len(), other.faces().len());
         assert!((valid(&moved.body, cx) - valid(&other, cx)).abs() < 1e-6);
@@ -2119,4 +2134,41 @@ fn healing_an_upright_restores_both_mitres_and_the_next_offset() {
                 < 1e-6
         );
     }
+}
+
+#[test]
+fn a_rounded_cap_can_slide_along_through_bores() {
+    let d = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&d);
+    let b = bore(&bore(&cube(cx), -5., cx), 5., cx);
+    let cap = top(&b);
+    let rim = BlendAsk {
+        edges: b
+            .face(cap)
+            .unwrap()
+            .uses()
+            .filter(|u| {
+                matches!(
+                    u.edge().shape(),
+                    scx_brep::EdgeShape::Curve {
+                        curve: scx_curve::Curve::Line(_),
+                        ..
+                    }
+                )
+            })
+            .map(|u| u.edge().id())
+            .collect(),
+        section: Section::Circle,
+        size: Size::Radius(mm(1.)),
+    };
+    let rounded = scx_blend::blend(&b, &[rim], cx).unwrap().done.body;
+    let cap = top(&rounded);
+    let before = valid(&rounded, cx);
+    let moved = direct::move_faces(&rounded, &[cap], Motion::Offset(mm(3.)), cx).unwrap();
+    let area = 400. - 18. * std::f64::consts::PI;
+    assert!((valid(&moved.body, cx) - before - 3. * area).abs() < 1e-6);
+    assert!(moved.changes.faces.created.is_empty());
+    assert_eq!(moved.changes.faces.kept(cap), vec![cap]);
+    assert!(direct::move_faces(&rounded, &[cap], Motion::Offset(mm(-21.)), cx).is_err());
 }

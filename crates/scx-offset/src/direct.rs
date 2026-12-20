@@ -46,6 +46,7 @@ use crate::OffsetError;
 mod end;
 mod feature;
 mod shoulder;
+mod slide;
 
 /// Move a selection as one operation, preserving the sizes of recognised
 /// adjacent rounds. Use the same input for each sample of a drag.
@@ -138,6 +139,11 @@ fn edit(
             && let Some(out) = cx.metered(&mut budget, |cx| replace_chain(body, with, cx))?
         {
             return Ok(out);
+        }
+        if let Some(done) = cx.metered(&mut budget, |cx| {
+            slide::slide(body, faces, request, &[], cx)
+        })? {
+            return Ok(done);
         }
         let step = |b: &Brep, cx: &mut Cx<'_>| bare(b, faces, request, cx);
 
@@ -305,6 +311,7 @@ fn validate(body: &Brep, faces: &[FaceId], cx: &Cx<'_>) -> Result<(), OffsetErro
 pub struct Prepared<'a> {
     body: &'a Brep,
     faces: Vec<FaceId>,
+    chamfers: Vec<FaceId>,
     turn: Option<crate::blends::Turn>,
 }
 
@@ -340,6 +347,7 @@ pub fn prepare_with_chamfers<'a>(
     Ok(Prepared {
         body,
         faces: faces.to_vec(),
+        chamfers: chamfers.to_vec(),
         turn,
     })
 }
@@ -358,9 +366,23 @@ impl Prepared<'_> {
             return Err(OffsetError::OtherDocument);
         }
         let step = |b: &Brep, cx: &mut Cx<'_>| bare(b, &self.faces, Request::Motion(by), cx);
-        evaluate(cx, |cx| match &self.turn {
-            Some(turn) => turn.apply(self.body, cx, step),
-            None => step(self.body, cx),
+        evaluate(cx, |cx| {
+            let mut budget = cx.budget();
+            if let Some(done) = cx.metered(&mut budget, |cx| {
+                slide::slide(
+                    self.body,
+                    &self.faces,
+                    Request::Motion(by),
+                    &self.chamfers,
+                    cx,
+                )
+            })? {
+                return Ok(done);
+            }
+            match &self.turn {
+                Some(turn) => turn.apply(self.body, cx, step),
+                None => step(self.body, cx),
+            }
         })
     }
 }
