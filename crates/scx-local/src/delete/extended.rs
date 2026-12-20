@@ -299,7 +299,7 @@ fn trimmed(
         }
         let uv = uv.ok_or(LocalDefect::NoBox)?;
         let disc = g.first().and_then(|&i| discs.get(i).copied().flatten());
-        let Some(r) = ring(body, &fs, (uv, disc), (ext, &gap_edges), cx)? else {
+        let Some(r) = ring(work, &fs, (uv, disc), (ext, &gap_edges), cx)? else {
             return Ok(None);
         };
         rings.push(r);
@@ -1192,17 +1192,18 @@ fn same_uv(a: &Surface, b: &Surface, over: &Extent3d, zone: f64) -> bool {
 /// where the face shares no outer edge with the gap), so here the face's only loop is that
 /// loop reversed, the grown box's own boundary taken out.
 fn ring(
-    body: &Brep,
+    work: &mut Work<'_, '_>,
     fs: &[FaceId],
     (uv, disc): (Extent2d, Option<usize>),
     (ext, gap): (f64, &BTreeSet<EdgeId>),
     cx: &mut Cx<'_>,
 ) -> Result<Option<Ring>, LocalError> {
+    let body = work.body;
     let f = *nth(fs, 0)?;
     let flip = out_reversed(body, f)?;
     if let Some(seam) = seam_uses(body.face(f).ok_or_else(|| absent(f.into()))?.record()) {
         return match (fs, disc) {
-            ([_], None) => turned(body, (f, flip), seam, (uv, ext, gap), cx),
+            ([_], None) => turned(work, (f, flip), seam, (uv, ext, gap), cx),
             _ => Ok(None),
         };
     }
@@ -1240,9 +1241,8 @@ fn ring(
     // base: the pin's non-B-spline arms of `extended_in_turn`, [`extend_sides_over`]), on its
     // own parameters, so the pcurves stand.
     if disc.is_none() && matches!(surface, Surface::Procedural(_)) {
-        let mut budget = cx.budget();
         let grown =
-            extend_sides_over(&surface, uv, ContinueAs::Tangent, ext, &mut budget, cx.stop)?;
+            extend_sides_over(&surface, uv, ContinueAs::Tangent, ext, work.budget, cx.stop)?;
         for o in grown.owed {
             cx.scratch.owe(o, Some(Entity::Face(f)));
         }
@@ -2348,12 +2348,13 @@ pub(super) fn extension(body: &Brep, c: &[Bound]) -> Result<f64, LocalError> {
 /// where a NURBS surface is closed in neither or both of its parameters. A NURBS surface
 /// closed in `v` (its seam along `u`) is the same with the two parameters' roles swapped.
 fn turned(
-    body: &Brep,
+    work: &mut Work<'_, '_>,
     (f, flip): (FaceId, bool),
     (i, j): (usize, usize),
     (uv, ext, gap): (Extent2d, f64, &BTreeSet<EdgeId>),
     cx: &mut Cx<'_>,
 ) -> Result<Option<Ring>, LocalError> {
+    let body = work.body;
     let face = body.face(f).ok_or_else(|| absent(f.into()))?;
     // The surface the band lies on and the face's region grown along its open direction: an
     // analytic kind's along its generator alone, capped at an apex or a pole (`grown`, the
@@ -2385,13 +2386,12 @@ fn turned(
         // A procedural face by its own extension over the face's box ([`extend_sides_over`]),
         // its turn left (closed, or a revolution's sides round its axis).
         Surface::Procedural(_) => {
-            let mut budget = cx.budget();
             let ex = extend_sides_over(
                 face.surface(),
                 uv,
                 ContinueAs::Tangent,
                 ext,
-                &mut budget,
+                work.budget,
                 cx.stop,
             )?;
             for o in ex.owed {

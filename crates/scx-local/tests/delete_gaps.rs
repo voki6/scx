@@ -851,6 +851,40 @@ fn barrel_profile() -> Vec<Segment> {
     segs
 }
 
+/// A shaft with an open keyway. Its lid is a procedural offset of a
+/// plane one unit lower. Refitting the offset over the extension needs
+/// more than one evaluation, even before the rings can be cut.
+#[test]
+fn metered_extension_of_an_offset_lid() {
+    use scx_surface::{Offset, Procedural, Surface};
+    use std::sync::Arc;
+    let shaft = cylinder_at([0.; 3], 5., 20.);
+    let b = minus(&shaft, &block_at([-1., -10., 8.], [2., 7., 20.]));
+    let g = faces_in(&b, [-1., -5., 8.], [1., -3., 20.]);
+    assert_eq!(g.len(), 4);
+    let lid = b
+        .faces()
+        .find(|f| f.uses().all(|u| (u.start().point().z - 20.).abs() < 1e-8))
+        .unwrap();
+    let uv = lid.record().uv_extent().unwrap();
+    let shifted = lid
+        .surface()
+        .transformed(&scx_num::math::Affine::translation(-Vec3::Z))
+        .unwrap()
+        .0;
+    let base = Surface::Nurbs(Arc::new(shifted.to_nurbs(&uv).unwrap()));
+    let stop = Stop::new();
+    let off = Offset::new(base, mm(1.), uv, 1e-5, &mut Budget::unlimited(), &stop).unwrap();
+    let surface = Surface::Procedural(Arc::new(Procedural::new(off).unwrap()));
+    let mut draft = b.edit();
+    draft.face_mut(lid.id()).unwrap().surface = surface;
+    let b = draft.finish(&doc()).map_err(|e| e.cause).unwrap().0;
+    let mut short = Budget::new(1);
+    let out = with_cx(|cx| cx.metered(&mut short, |cx| delete_faces(&b, &g, cx)));
+    assert!(out.is_err());
+    assert!(short.used() > short.limit(), "charged {}", short.used());
+}
+
 /// PF1239: a keyway open through the barrel's top (`-1 <= x <= 1, y <= -3, z >= 8`). Its four
 /// faces deleted, the two neighbours (the procedural side round its whole turn and the top
 /// disc) are no lens's: the pin's extended-surface rebuild extends the side (its generator
