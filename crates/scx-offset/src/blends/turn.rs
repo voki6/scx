@@ -35,7 +35,7 @@ pub(crate) fn prepare_turn(
     if carried.is_empty() {
         return Ok(None);
     }
-    let gone: Vec<_> = carried.iter().map(|c| c.face).collect();
+    let gone = swept_ends(body, &carried);
     let mut sharp = crate::direct::stage(
         cx,
         &mut budget,
@@ -45,6 +45,67 @@ pub(crate) fn prepare_turn(
     .kind();
     sharp.settle(cx.scratch, mark);
     Ok(Some(Turn { carried, sharp }))
+}
+
+// A swept corner can end both neighbouring cylinders at a single point.
+// The horn between them is not itself a two-support round. Remove it with
+// those rounds only if both are carried around the very same planar cap.
+fn swept_ends(body: &Brep, carried: &[Carried]) -> Vec<FaceId> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let faces: BTreeMap<_, _> = carried.iter().map(|c| (c.face, c)).collect();
+    let mut gone: BTreeSet<_> = faces.keys().copied().collect();
+    for c in carried {
+        let Some(f) = body.face(c.face) else { continue };
+        let Surface::Cylinder(side) = f.surface() else {
+            continue;
+        };
+        for u in f.uses() {
+            for fin in u.edge().fins() {
+                if gone.contains(&fin.face) {
+                    continue;
+                }
+                let Some(corner) = body.face(fin.face) else {
+                    continue;
+                };
+                let Surface::Torus(t) = corner.surface() else {
+                    continue;
+                };
+                if t.major() != t.minor() || t.minor() != side.radius() || t.pole().is_none() {
+                    continue;
+                }
+                let peers: BTreeSet<_> = corner
+                    .uses()
+                    .flat_map(|u| u.edge().fins())
+                    .map(|other| other.face)
+                    .filter(|&id| id != fin.face)
+                    .collect();
+                if peers.len() != 3 || !peers.contains(&c.face) {
+                    continue;
+                }
+                for &cap in &c.supports {
+                    if !peers.contains(&cap)
+                        || !body
+                            .face(cap)
+                            .is_some_and(|p| matches!(p.surface(), Surface::Plane(_)))
+                    {
+                        continue;
+                    }
+                    let paired = peers.iter().any(|&id| {
+                        id != c.face
+                            && id != cap
+                            && faces.get(&id).is_some_and(|other| other.supports.contains(&cap))
+                            && body.face(id).is_some_and(|g| {
+                                matches!(g.surface(), Surface::Cylinder(s) if s.radius() == side.radius())
+                            })
+                    });
+                    if paired {
+                        gone.insert(fin.face);
+                    }
+                }
+            }
+        }
+    }
+    gone.into_iter().collect()
 }
 
 impl Turn {

@@ -1890,3 +1890,108 @@ fn descending_past_a_bore_floor_keeps_the_surviving_cap() {
         }
     }
 }
+
+fn stepped_rim(turn: scx_blend::TurnChoice, cx: &mut Cx<'_>) -> Brep {
+    let b = cube(cx);
+    let c = scx_make::block(&frame(2., 2., -10.), [mm(20.); 3], cx)
+        .unwrap()
+        .body;
+    let base = scx_boolean::boolean(&b, &c, scx_boolean::BooleanOp::Union, cx)
+        .unwrap()
+        .body;
+    let lid = top(&base);
+    let edges = base
+        .face(lid)
+        .unwrap()
+        .uses()
+        .map(|u| u.edge().id())
+        .collect();
+    scx_blend::blend_with(
+        &base,
+        &[BlendAsk {
+            edges,
+            size: Size::Radius(mm(2.)),
+            section: Section::Circle,
+        }],
+        &scx_blend::BlendOptions {
+            turn,
+            ..Default::default()
+        },
+        cx,
+    )
+    .unwrap()
+    .done
+    .body
+}
+
+// The two inward turns start with one rail each. A new horn face on
+// either turn also blocks the next delete-and-rebuild operation.
+#[test]
+fn an_offset_keeps_the_inner_mitres_for_the_next_turn() {
+    let d = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&d);
+    let rim = stepped_rim(scx_blend::TurnChoice::Mitre, cx);
+    let check = |b: &Brep, cx: &mut Cx<'_>| {
+        assert_eq!(b.faces().count(), 18);
+        let rounds = b
+            .faces()
+            .filter_map(|f| match f.surface() {
+                Surface::Cylinder(c) => Some(c.radius().mm()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rounds.len(), 8);
+        assert!(rounds.iter().all(|r| (r - 2.).abs() < 1e-8));
+        valid(b, cx)
+    };
+    let before = check(&rim, cx);
+    for dz in [2., -3.] {
+        let raised = direct::move_faces(&rim, &[top(&rim)], Motion::Offset(mm(dz)), cx).unwrap();
+        assert!((check(&raised.body, cx) - before - 736. * dz).abs() < 1e-6);
+        let ids = raised.changes.faces.kept(top(&rim));
+        let [id] = ids.as_slice() else { panic!() };
+        for dir in [Vec3::X, Vec3::Y, Vec3::X - Vec3::Y] {
+            let rotate = |degrees: f64| Motion::Rotate {
+                point: Point3::new(6., 6., 10. + dz),
+                axis: dir.normalized().unwrap(),
+                angle: degrees.to_radians(),
+            };
+            let next = direct::move_faces(&raised.body, &[*id], rotate(10.), cx).unwrap();
+            check(&next.body, cx);
+            let kept = next.changes.faces.kept(*id);
+            let [lid] = kept.as_slice() else { panic!() };
+            let back = direct::move_faces(&next.body, &[*lid], rotate(-10.), cx).unwrap();
+            assert!((check(&back.body, cx) - before - 736. * dz).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn a_swept_reentrant_rim_can_be_edited_again() {
+    let d = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&d);
+    let rim = stepped_rim(scx_blend::TurnChoice::Auto, cx);
+    assert_eq!(rim.faces().count(), 20);
+    let raised = direct::move_faces(&rim, &[top(&rim)], Motion::Offset(mm(2.)), cx).unwrap();
+    assert_eq!(raised.body.faces().count(), 20);
+    assert!((valid(&raised.body, cx) - valid(&rim, cx) - 1472.).abs() < 1e-6);
+    let images = raised.changes.faces.kept(top(&rim));
+    let [id] = images.as_slice() else { panic!() };
+    let turn = Motion::Rotate {
+        point: Point3::new(6., 6., 12.),
+        axis: Vec3::Y.normalized().unwrap(),
+        angle: 10_f64.to_radians(),
+    };
+    let next = direct::move_faces(&raised.body, &[*id], turn, cx).unwrap();
+    // The inclined cap no longer meets the upright edges squarely.
+    // Auto therefore uses the mitred junctions of the same inclined rim.
+    let mitred = stepped_rim(scx_blend::TurnChoice::Mitre, cx);
+    let offset = direct::move_faces(&mitred, &[top(&mitred)], Motion::Offset(mm(2.)), cx).unwrap();
+    let ids = offset.changes.faces.kept(top(&mitred));
+    let [lid] = ids.as_slice() else { panic!() };
+    let expected = direct::move_faces(&offset.body, &[*lid], turn, cx).unwrap();
+    assert_eq!(next.body.faces().count(), 18);
+    assert!((valid(&next.body, cx) - valid(&expected.body, cx)).abs() < 1e-6);
+}

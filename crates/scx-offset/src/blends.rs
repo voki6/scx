@@ -1469,6 +1469,46 @@ fn follow<K>(
 mod turn;
 pub(crate) use turn::{Turn, prepare_turn};
 
+// When two old round faces share an edge they meet directly. A swept
+// turn would put a new face between them. Recover that choice only at
+// the common end of the corresponding new edges. A newly formed turn
+// or a turn that already had an intervening patch keeps its own policy.
+fn carried_mitres(
+    body: &Brep,
+    moved: &Brep,
+    rounds: &[(EdgeId, FaceId)],
+) -> Vec<scx_blend::EdgeTurn> {
+    let mut at = BTreeMap::<VertexId, Vec<(EdgeId, FaceId)>>::new();
+    for &(id, face) in rounds {
+        if let Some(edge) = moved.edge(id) {
+            for vertex in edge.ends() {
+                at.entry(vertex).or_default().push((id, face));
+            }
+        }
+    }
+    let mut turns = Vec::new();
+    for (vertex, ends) in at {
+        let &[(edge, first), (other, second)] = ends.as_slice() else {
+            continue;
+        };
+        if first != second
+            && edge != other
+            && body.face(first).is_some_and(|f| {
+                f.uses()
+                    .any(|u| u.edge().fins().any(|fin| fin.face == second))
+            })
+        {
+            turns.push(scx_blend::EdgeTurn {
+                edge,
+                vertex: Some(vertex),
+                turn: scx_blend::TurnChoice::Mitre,
+                group: 0,
+            });
+        }
+    }
+    turns
+}
+
 fn rebuild<K>(
     body: &Brep,
     carried: &[Carried],
@@ -1497,6 +1537,7 @@ fn rebuild<K>(
         Some(done) => removed.then(done),
     };
     let mut blend_asks: Vec<BlendAsk> = Vec::with_capacity(carried.len());
+    let mut rounds = Vec::new();
     let mut asks_linked: Vec<bool> = Vec::with_capacity(carried.len());
     // the asks that put back a round read at samples
     let mut asks_sampled: Vec<bool> = Vec::with_capacity(carried.len());
@@ -1627,6 +1668,9 @@ fn rebuild<K>(
                 continue;
             }
         }
+        if matches!(size, AskSize::Radius(_)) && c.section == Section::Circle {
+            rounds.extend(edges.iter().map(|&id| (id, c.face)));
+        }
         // The rounds of a chain are one ask, so that they are mitred where they meet.
         let chained = blend_asks
             .iter_mut()
@@ -1655,6 +1699,7 @@ fn rebuild<K>(
         // it does (row PF3892, `EdgeOverflow::RollPast`)
         let opts = scx_blend::BlendOptions {
             edge_overflow: scx_blend::EdgeOverflow::RollPast,
+            edge_turns: carried_mitres(body, &moved, &rounds),
             ..scx_blend::BlendOptions::default()
         };
         let made = crate::direct::stage(
