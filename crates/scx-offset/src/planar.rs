@@ -950,6 +950,14 @@ impl Soup {
                 .area(poly)
                 .normalized()
                 .is_none_or(|n| n.as_vec().dot(g.m).abs() < SQUARE);
+            // Strictly above: neither clip contributes a section edge
+            // and the upper clip keeps the original vertices in order.
+            if side.iter().all(|&s| s > 0.0) {
+                if !square && pts.len() >= 3 {
+                    above.push(Cover::new(pts.into_iter().map(flat).collect()));
+                }
+                continue;
+            }
             for keep_above in [true, false] {
                 let (clipped, on_plane) = clip(&poly.pts, &pts, &side, keep_above);
                 if !on_plane.is_empty() && !moved.beside.contains(&i) {
@@ -975,30 +983,41 @@ impl Soup {
         budget
             .charge((pieces.len() * (segs.len() + 1)) as u64)
             .map_err(exhausted)?;
-        let w_plus = |q: Point2| above.iter().map(|p| wind(&p.pts, q)).sum::<i32>();
-        let w_minus = |q: Point2| w_plus(q) + cop.iter().map(|p| wind(&p.0, q)).sum::<i32>();
-        let solid_below = |q: Point2| w_minus(q) >= 1 && w_plus(q) <= 0;
-        let solid_above = |q: Point2| w_plus(q) >= 1 && w_minus(q) <= 0;
-        // Each piece's two samples, one on each side (`sampled`).
-        let sides: Vec<(Point2, Point2)> = pieces
-            .iter()
-            .enumerate()
-            .map(|(k, &[a, b])| sampled(&pieces, k, [a, b], &above))
-            .collect();
-        let mut faces = Vec::new();
-        for (up, sel) in [
-            (true, &solid_below as &dyn Fn(Point2) -> bool),
-            (false, &solid_above as &dyn Fn(Point2) -> bool),
-        ] {
-            // Directed pieces with the selection on their left, and an inside sample.
-            let mut kept: Vec<(Point2, Point2, Point2)> = Vec::new();
-            for (&[a, b], &(l, r)) in pieces.iter().zip(&sides) {
-                match (sel(l), sel(r)) {
-                    (true, false) => kept.push((a, b, l)),
-                    (false, true) => kept.push((b, a, r)),
-                    _ => {}
-                }
+        // A sample bounds the solid only where the positive fill changes
+        // across the plane. Read each winding once for both orientations.
+        let facing = |q: Point2| {
+            let on = cop.iter().map(|p| wind(&p.0, q)).sum::<i32>();
+            if on == 0 {
+                return None;
             }
+            // The crossing rule counts a lower endpoint but not an upper
+            // one. Outside that half-open span no edge can contribute.
+            let over = above
+                .iter()
+                .filter(|p| p.lo.y <= q.y && q.y < p.hi.y)
+                .map(|p| wind(&p.pts, q))
+                .sum::<i32>();
+            let below = over + on >= 1;
+            (below != (over >= 1)).then_some(below)
+        };
+        let mut upward = Vec::new();
+        let mut downward = Vec::new();
+        for (k, &[a, b]) in pieces.iter().enumerate() {
+            let (l, r) = sampled(&pieces, k, [a, b], &above);
+            let (left, right) = (facing(l), facing(r));
+            if left == right {
+                continue;
+            }
+            // Direct each piece with the selected side on its left.
+            if let Some(up) = left {
+                (if up { &mut upward } else { &mut downward }).push((a, b, l));
+            }
+            if let Some(up) = right {
+                (if up { &mut upward } else { &mut downward }).push((b, a, r));
+            }
+        }
+        let mut faces = Vec::new();
+        for (up, kept) in [(true, upward), (false, downward)] {
             for (outer, holes, inside) in
                 chain(&kept, tol, budget, stop)?.ok_or_else(|| topology(asks))?
             {
@@ -1482,15 +1501,31 @@ fn arrange(
             (s, s.length())
         })
         .collect();
-    for (i, &[a, b]) in segs.iter().enumerate() {
+    // A crossing already gives both parameters. Carry the second to
+    // the later segment. Keep auxiliary storage linear even on dense
+    // arrangements: a row with many cuts scans its earlier rows again.
+    let mut pending = vec![Some(Vec::new()); segs.len()];
+    for (i, (&[a, b], &(r, rl))) in segs.iter().zip(&dirs).enumerate() {
         spend(budget, stop, segs.len())?;
-        let r = b - a;
-        let rl = r.length();
-        let mut ts = vec![0.0, 1.0];
-        for ((j, &[c, d]), &(s, sl)) in segs.iter().enumerate().zip(&dirs) {
+        let saved = pending.get_mut(i).and_then(Option::take);
+        let first = if saved.is_some() { i + 1 } else { 0 };
+        let mut ts = saved.unwrap_or_default();
+        ts.extend([0.0, 1.0]);
+        for (j, (&[c, d], &(s, sl))) in segs.iter().zip(&dirs).enumerate().skip(first) {
             if i == j {
                 continue;
             }
+            let mut save = |u: f64| {
+                if let Some(slot) = pending.get_mut(j)
+                    && let Some(later) = slot
+                {
+                    if later.len() < 16 {
+                        later.push(u);
+                    } else {
+                        *slot = None;
+                    }
+                }
+            };
             // Two segments lie along one line where each one's ends are within `tol` of the
             // other's line (row PF4079). Read by distances, not by the angle between them:
             // a segment a few zones long has its direction only to the rounding of its ends
@@ -1507,6 +1542,12 @@ fn arrange(
                         ts.push(t);
                     }
                 }
+                for p in [a, b] {
+                    let u = (p - c).dot(s) / (sl * sl);
+                    if u > 0.0 && u < 1.0 {
+                        save(u);
+                    }
+                }
                 continue;
             }
             let den = cross2(r, s);
@@ -1516,6 +1557,7 @@ fn arrange(
                 let (et, eu) = (tol / rl, tol / sl);
                 if t > -et && t < 1.0 + et && u > -eu && u < 1.0 + eu {
                     ts.push(t.clamp(0.0, 1.0));
+                    save(u.clamp(0.0, 1.0));
                 }
             }
         }
@@ -1865,12 +1907,6 @@ fn assemble(
         faces.push(loops);
     }
     let vp = |i: usize| get(&verts, i, ZERO);
-    let off_line = |w: Vec3, a: Vec3, b: Vec3| {
-        let r = b - a;
-        let l2 = r.dot(r);
-        let t = (w - a).dot(r) / l2;
-        (t, (w - (a + r * t)).length())
-    };
     // A vertex inside another face's edge splits it.
     for loops in &mut faces {
         for l in loops.iter_mut() {
@@ -1880,12 +1916,22 @@ fn assemble(
                 spend(budget, stop, verts.len())?;
                 let (a, b) = (get(l, i, 0), get(l, (i + 1) % k, 0));
                 split.push(a);
-                let len = (vp(b) - vp(a)).length();
-                let mut inner: Vec<(f64, usize)> = (0..verts.len())
-                    .filter(|&w| w != a && w != b)
-                    .filter_map(|w| {
-                        let (t, dist) = off_line(vp(w), vp(a), vp(b));
-                        (t * len > tol && (1.0 - t) * len > tol && dist <= tol).then_some((t, w))
+                // Project on the open edge first. A vertex at an end or
+                // beyond it cannot split the edge, whatever its distance.
+                let start = vp(a);
+                let r = vp(b) - start;
+                let len = r.length();
+                let l2 = r.dot(r);
+                let mut inner: Vec<(f64, usize)> = verts
+                    .iter()
+                    .enumerate()
+                    .filter(|&(w, _)| w != a && w != b)
+                    .filter_map(|(w, &p)| {
+                        let t = (p - start).dot(r) / l2;
+                        (t * len > tol
+                            && (1.0 - t) * len > tol
+                            && (p - (start + r * t)).length() <= tol)
+                            .then_some((t, w))
                     })
                     .collect();
                 inner.sort_by(|x, y| x.0.total_cmp(&y.0));
@@ -1910,7 +1956,12 @@ fn assemble(
             ns.sort_unstable();
             ns.dedup();
             match ns.as_slice() {
-                [p, q] => (off_line(vp(w), vp(*p), vp(*q)).1 <= tol).then_some(w),
+                [p, q] => {
+                    let (a, b) = (vp(*p), vp(*q));
+                    let r = b - a;
+                    let t = (vp(w) - a).dot(r) / r.dot(r);
+                    ((vp(w) - (a + r * t)).length() <= tol).then_some(w)
+                }
                 _ => None,
             }
         });
