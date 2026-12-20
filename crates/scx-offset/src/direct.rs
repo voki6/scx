@@ -64,6 +64,23 @@ pub fn move_faces(
     edit(body, faces, Request::Motion(by), cx)
 }
 
+/// Delete the selected faces and heal the opening. A complete corner
+/// round with both its end patches is removed between the two rims.
+/// Other selections use the ordinary local face deletion.
+///
+/// # Errors
+///
+/// Invalid picks, failed closure or a rim which cannot be restored
+/// on both supports are refused. Cancellation and work limits apply.
+pub fn delete_faces(
+    body: &Brep,
+    faces: &[FaceId],
+    cx: &mut Cx<'_>,
+) -> Result<Done<scx_local::Deleted>, OffsetError> {
+    validate(body, faces, cx)?;
+    evaluate(cx, |cx| crate::blends::heal(body, faces, cx))
+}
+
 /// Replace supports together. A hinge edit supplies the new plane through
 /// the fixed hinge and the moved edge. Its old finite boundary is not a
 /// limit on the extension of the adjacent faces. A cylinder supplied
@@ -244,10 +261,10 @@ fn replace_chain(
 /// The budget covers exactly this call, including the final crossing
 /// check. A prepared sample carries the heal's provenance and warnings
 /// without charging its work again.
-fn evaluate(
+fn evaluate<K>(
     cx: &mut Cx<'_>,
-    op: impl FnOnce(&mut Cx<'_>) -> Result<Done<Moved>, OffsetError>,
-) -> Result<Done<Moved>, OffsetError> {
+    op: impl FnOnce(&mut Cx<'_>) -> Result<Done<K>, OffsetError>,
+) -> Result<Done<K>, OffsetError> {
     let mark = cx.scratch.owed_mark();
     let before = cx.scratch.charged();
     let mut made = op(cx)?;

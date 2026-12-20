@@ -1995,3 +1995,128 @@ fn a_swept_reentrant_rim_can_be_edited_again() {
     assert_eq!(next.body.faces().count(), 18);
     assert!((valid(&next.body, cx) - valid(&expected.body, cx)).abs() < 1e-6);
 }
+
+// A tight upright (r < R < 2r) makes a stored revolution on the
+// upper rim and an ordinary torus on the lower one. Build the reference
+// with the desired sharp edge and height before rolling either rim.
+fn rounded_steps(height: f64, omit: Option<(f64, f64)>, cx: &mut Cx<'_>) -> Brep {
+    let block = |x, cx: &mut Cx<'_>| {
+        scx_make::block(&frame(x, x, -10.), [mm(20.), mm(20.), mm(height)], cx)
+            .unwrap()
+            .body
+    };
+    let base = scx_boolean::boolean(
+        &block(-10., cx),
+        &block(2., cx),
+        scx_boolean::BooleanOp::Union,
+        cx,
+    )
+    .unwrap()
+    .body;
+    let ask = |edges, r| BlendAsk {
+        edges,
+        size: Size::Radius(mm(r)),
+        section: Section::Circle,
+    };
+    let upright = base
+        .edges()
+        .filter(|e| {
+            let p = e.start().point();
+            (p.z - e.end().point().z).abs() > 1.
+                && !omit.is_some_and(|(x, y)| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6)
+        })
+        .map(scx_brep::Edge::id)
+        .collect();
+    let walls = scx_blend::blend(&base, &[ask(upright, 3.5)], cx)
+        .unwrap()
+        .done
+        .body;
+    let rim = |z: f64| {
+        walls
+            .edges()
+            .filter(|e| {
+                (e.start().point().z - z).abs() < 1e-6 && (e.end().point().z - z).abs() < 1e-6
+            })
+            .map(scx_brep::Edge::id)
+            .collect()
+    };
+    scx_blend::blend_with(
+        &walls,
+        &[ask(rim(height - 10.), 2.), ask(rim(-10.), 1.)],
+        &scx_blend::BlendOptions {
+            turn: scx_blend::TurnChoice::Mitre,
+            ..Default::default()
+        },
+        cx,
+    )
+    .unwrap()
+    .done
+    .body
+}
+
+#[test]
+fn a_mixed_rim_moves_and_keeps_its_corner_rounds() {
+    let d = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&d);
+    let b = rounded_steps(20., None, cx);
+    assert!(
+        b.faces()
+            .any(|f| matches!(f.surface(), Surface::Procedural(_)))
+    );
+    let cap = top(&b);
+    for dz in [-2., 3.] {
+        let moved = direct::move_faces(&b, &[cap], Motion::Offset(mm(dz)), cx).unwrap();
+        let other = rounded_steps(20. + dz, None, cx);
+        assert_eq!(moved.body.faces().len(), other.faces().len());
+        assert!((valid(&moved.body, cx) - valid(&other, cx)).abs() < 1e-6);
+        for f in b.faces() {
+            assert_eq!(moved.changes.faces.kept(f.id()).len(), 1);
+        }
+    }
+}
+
+#[test]
+fn healing_an_upright_restores_both_mitres_and_the_next_offset() {
+    let d = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&d);
+    let b = rounded_steps(20., None, cx);
+    for (x, y, corner) in [
+        (-6.5, -6.5, (-10., -10.)),
+        (-1.5, 13.5, (2., 10.)),
+        (13.5, -1.5, (10., 2.)),
+    ] {
+        let wall = b
+            .faces()
+            .find(|f| {
+                matches!(f.surface(),Surface::Cylinder(c) if c.frame().z().as_vec().z.abs()>0.99 &&
+            (c.frame().origin().x-x).abs()<1e-6 && (c.frame().origin().y-y).abs()<1e-6)
+            })
+            .unwrap();
+        let mut picks = vec![wall.id()];
+        picks.extend(
+            wall.uses()
+                .flat_map(|u| u.edge().fins())
+                .map(|n| n.face)
+                .filter(|&id| {
+                    matches!(
+                        b.face(id).unwrap().surface(),
+                        Surface::Torus(_) | Surface::Procedural(_)
+                    )
+                }),
+        );
+        assert_eq!(picks.len(), 3);
+        picks.reverse();
+        let healed = direct::delete_faces(&b, &picks, cx).unwrap();
+        let expected = rounded_steps(20., Some(corner), cx);
+        assert_eq!(healed.body.faces().len(), 47);
+        assert!((valid(&healed.body, cx) - valid(&expected, cx)).abs() < 1e-6);
+        let lid = top(&healed.body);
+        let moved = direct::move_faces(&healed.body, &[lid], Motion::Offset(mm(2.)), cx).unwrap();
+        assert!(
+            (valid(&moved.body, cx) - valid(&rounded_steps(22., Some(corner), cx), cx)).abs()
+                < 1e-6
+        );
+    }
+}
