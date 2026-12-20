@@ -66,6 +66,17 @@ impl<I: Id, T> Table<I, T> {
         }
     }
 
+    /// Leave every slot empty, preserving the next id without cloning any records.
+    pub(crate) fn vacated(&self) -> Self {
+        let mut slots = Vec::with_capacity(self.slots());
+        slots.resize_with(self.slots(), || None);
+        Self {
+            slots: Arc::new(slots),
+            live: 0,
+            id: PhantomData,
+        }
+    }
+
     /// The record at `id`.
     pub(crate) fn get(&self, id: I) -> Option<&T> {
         self.slots.get(id.slot())?.as_ref()

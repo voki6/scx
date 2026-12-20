@@ -4,9 +4,7 @@
 use scx_brep::op::{Cx, Done, MergeFaces, Proofs, Report, decided_warnings, record_owed};
 use std::collections::{BTreeMap, BTreeSet};
 
-use scx_brep::{
-    Brep, CrossProof, Document, Edge, EdgeId, Entity, Face, FaceId, Operand, Region, Shell, Vertex,
-};
+use scx_brep::{Brep, CrossProof, Document, EdgeId, Entity, FaceId, Operand};
 use scx_num::budget::{Budget, Stop};
 use scx_num::cert::DecisionSite;
 
@@ -354,29 +352,11 @@ fn same_body(a: &Brep, op: BooleanOp, cx: &Cx<'_>) -> Result<Done<NoItems>, Bool
             operand: Side::A.operand(),
         }));
     }
-    let mut draft = a.edit();
-    if op == BooleanOp::Subtract {
-        let faces: Vec<_> = a.faces().map(Face::id).collect();
-        let edges: Vec<_> = a.edges().map(Edge::id).collect();
-        let vertices: Vec<_> = a.vertices().map(Vertex::id).collect();
-        let shells: Vec<_> = a.shells().map(Shell::id).collect();
-        let regions: Vec<_> = a.regions().map(Region::id).collect();
-        for f in faces {
-            draft.remove_face(f);
-        }
-        for e in edges {
-            draft.remove_edge(e);
-        }
-        for v in vertices {
-            draft.remove_vertex(v);
-        }
-        for s in shells {
-            draft.remove_shell(s);
-        }
-        for r in regions {
-            draft.remove_region(r);
-        }
-    }
+    let draft = if op == BooleanOp::Subtract {
+        a.edit_empty()
+    } else {
+        a.edit()
+    };
     let (body, changes) = draft
         .finish(cx.doc)
         .map_err(|_| BooleanError::Defect(BooleanDefect::Build))?;

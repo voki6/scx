@@ -75,6 +75,67 @@ fn an_empty_draft_finishes_to_the_outside_alone() {
 }
 
 #[test]
+fn an_empty_edit_keeps_slots_notes_and_origins() {
+    use scx_num::cert::{Basis, Owed};
+    let doc = Document::default();
+    let mut s = sheet();
+    let gone = s
+        .draft
+        .add_vertex(VertexRecord::new(Point3::new(1.0, 2.0, 3.0)))
+        .unwrap();
+    s.draft.remove_vertex(gone).unwrap();
+    s.draft.note_removed(op::Removed {
+        how: op::Removal::Rounded,
+        area: 1.0,
+        bound: 0.0,
+    });
+    s.draft.note(Basis::Sampled {
+        owed: Owed::CrossPairs,
+    });
+    let (body, _) = s.draft.finish(&doc).unwrap();
+    let mut old = body.edit();
+    old.remove_face(s.face).unwrap();
+    old.remove_edge(s.edge).unwrap();
+    old.remove_vertex(s.vertex).unwrap();
+    old.remove_shell(s.shell).unwrap();
+    let (empty, log) = body.edit_empty().finish(&doc).unwrap();
+    let (expected, changes) = old.clone().finish(&doc).unwrap();
+    assert!(empty.same_content(&expected));
+    assert_eq!(log, changes);
+    assert_eq!(empty.removed(), body.removed());
+    assert_eq!(empty.noted(), body.noted());
+    let rebuild = |mut draft: Draft| {
+        let shell = draft
+            .add_shell(ShellRecord::new(RegionId::OUTSIDE))
+            .unwrap();
+        let v = draft
+            .add_vertex(VertexRecord::new(Point3::new(0.0, 0.0, 0.0)))
+            .unwrap();
+        let e = draft
+            .add_edge(EdgeGeom::new(EdgeShape::Collapsed, [v, v]))
+            .unwrap();
+        let lone = EdgeUse::new(e, Sense::Forward, UseGeom::Point(Point2::new(0.0, 0.0)));
+        let f = draft
+            .add_face(FaceRecord::new(
+                plane(),
+                [shell, shell],
+                vec![LoopRecord::new(vec![lone])],
+            ))
+            .unwrap();
+        draft.derive(f, Origin::Face(s.face)).unwrap();
+        draft.derive(e, Origin::Edge(s.edge)).unwrap();
+        draft.derive(v, Origin::Vertex(s.vertex)).unwrap();
+        assert_eq!(v.index(), body.vertex_slots());
+        draft.finish(&doc).unwrap()
+    };
+    let (a, ac) = rebuild(old);
+    let (b, bc) = rebuild(body.edit_empty());
+    assert!(a.same_content(&b));
+    assert_eq!(ac, bc);
+    assert!(body.face(s.face).is_some());
+}
+
+#[test]
 fn add_face_appends_its_fins() {
     let s = sheet();
     let adj = s.draft.edge(s.edge).unwrap().adjacency();

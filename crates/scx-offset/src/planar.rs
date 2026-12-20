@@ -2051,27 +2051,7 @@ fn assemble(
         }
     }
     // The body: every old entity goes, the result's come in.
-    let mut draft = body.edit();
-    let old_faces: Vec<FaceId> = body.faces().map(scx_brep::Face::id).collect();
-    let old_edges: Vec<EdgeId> = body.edges().map(scx_brep::Edge::id).collect();
-    let old_vertices: Vec<VertexId> = body.vertices().map(scx_brep::Vertex::id).collect();
-    let old_shells: Vec<ShellId> = body.shells().map(scx_brep::Shell::id).collect();
-    let old_regions: Vec<RegionId> = body.regions().map(scx_brep::Region::id).collect();
-    for f in old_faces {
-        draft.remove_face(f);
-    }
-    for e in old_edges {
-        draft.remove_edge(e);
-    }
-    for v in old_vertices {
-        draft.remove_vertex(v);
-    }
-    for s in old_shells {
-        draft.remove_shell(s);
-    }
-    for r in old_regions {
-        draft.remove_region(r);
-    }
+    let mut draft = body.edit_empty();
     let full = |_| refuse();
     let mut regions: Vec<RegionId> = Vec::with_capacity(shells.len());
     for &v in &vols {

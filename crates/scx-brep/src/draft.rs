@@ -111,6 +111,42 @@ impl Draft {
         }
     }
 
+    /// A complete replacement. Keep the same log as removing every live
+    /// face, edge and vertex in turn, including across holes in the tables.
+    pub(crate) fn replacing(t: &Tables) -> Self {
+        let mut log = Log::new(t);
+        for (f, _) in t.faces.iter() {
+            log.removed(f.into());
+        }
+        for (e, _) in t.edges.iter() {
+            log.removed(e.into());
+        }
+        for (v, _) in t.vertices.iter() {
+            log.removed(v.into());
+        }
+        let mut regions = t.regions.clone();
+        for (id, _) in t.regions.iter().skip(1) {
+            regions.remove(id);
+        }
+        // perf: the old geometry and adjacency would be copied on first
+        // write, only to be discarded. No old fin or shell survives.
+        Self {
+            t: Tables {
+                regions,
+                shells: t.shells.vacated(),
+                faces: t.faces.vacated(),
+                edges: t.edges.vacated(),
+                adjacency: t.adjacency.vacated(),
+                vertices: t.vertices.vacated(),
+                removed: t.removed.clone(),
+                noted: t.noted.clone(),
+            },
+            log,
+            pending: BTreeSet::new(),
+            touched: Touched::whole(),
+        }
+    }
+
     /// A draft of the finished body `t`, stamped `resolution`, with its body cells.
     ///
     /// A body whose sides do not hold ([`Draft::finish_unoriented`], or

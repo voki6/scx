@@ -99,6 +99,15 @@ impl Brep {
         )
     }
 
+    /// An edit starting with every entity but the outside region removed.
+    /// New ids follow all old slots, including deleted ones. Body notes
+    /// and omitted features carry over. Removed faces, edges and vertices
+    /// can still be named as origins by [`Draft::derive`].
+    #[must_use]
+    pub fn edit_empty(&self) -> Draft {
+        Draft::replacing(&self.t)
+    }
+
     /// A draft of this body that writes in place wherever the body held the only reference.
     #[must_use]
     pub fn into_draft(self) -> Draft {
