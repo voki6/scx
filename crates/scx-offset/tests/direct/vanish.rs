@@ -1067,3 +1067,45 @@ fn closing_the_last_spans_consumes_only_the_contracting_triangles() {
         }
     }
 }
+
+#[test]
+fn separate_strips_keep_a_bore_between_them() {
+    let d = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&d);
+    for (sides, period) in [(6, 2), (6, 3), (8, 4)] {
+        let blank = bore(&prism_with_rim(sides, cx), 1., cx);
+        let want = valid(&blank, cx);
+        let edges = blank
+            .face(top(&blank))
+            .unwrap()
+            .uses()
+            .map(scx_brep::Use::edge)
+            .filter(|e| (e.start().point() - e.end().point()).length() > 10.)
+            .enumerate()
+            .filter(|(i, _)| (i + 1) % period != 0)
+            .map(|(_, e)| e.id())
+            .collect();
+        let ask = BlendAsk {
+            edges,
+            size: Size::Chamfer(scx_blend::Chamfer::Equal(mm(0.8))),
+            section: Section::Chord,
+        };
+        let cut = scx_blend::blend(&blank, &[ask], cx)
+            .unwrap()
+            .done
+            .body
+            .compact()
+            .0;
+        let mut ids: Vec<_> = cut.faces().filter(sloped).map(scx_brep::Face::id).collect();
+        assert_eq!(ids.len(), sides - sides / period);
+        for _ in 0..2 {
+            ids.reverse();
+            let out =
+                direct::move_faces(&cut, &ids, Motion::Offset(mm(0.8 / 2f64.sqrt())), cx).unwrap();
+            assert!((valid(&out.body, cx) - want).abs() < 1e-6);
+            assert_eq!(out.body.faces().len(), blank.faces().len());
+            no_tool(&out.changes);
+        }
+    }
+}

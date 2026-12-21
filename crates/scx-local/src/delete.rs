@@ -1509,7 +1509,7 @@ fn plan(
         }
         meets.sort_unstable();
         // A sphere or cylinder can keep clear of the filled material
-        // (filled_clear, #19692). For a single strip, try pairing the
+        // (filled_clear, #19692). For planar strips, try pairing the
         // ridges only if a face survived both coarse tests.
         let strip = std::cell::OnceCell::new();
         let mut apart = BTreeSet::new();
@@ -1518,7 +1518,7 @@ fn plan(
                 apart.insert(f);
                 continue;
             }
-            if faces.len() != gone.len() || gone.len() < 2 || plan.edges.len() != gone.len() {
+            if gone.len() < 2 || plan.edges.is_empty() || plan.edges.len() > gone.len() {
                 continue;
             }
             work.stop.check().map_err(|_| LocalError::Stopped)?;
@@ -1527,7 +1527,18 @@ fn plan(
                     .charge(gone.len() as u64)
                     .map_err(CurveError::Exhausted)?;
             }
-            if let Some(parts) = strip.get_or_init(|| strip_boxes(body, gone, &plan)) {
+            if let Some(parts) = strip.get_or_init(|| {
+                if faces.len() == gone.len() {
+                    return strip_boxes(body, gone, &plan);
+                }
+                // The plan accumulates pieces in key order. Prove the
+                // entire prefix, including any earlier disjoint spans.
+                let covered = piece
+                    .iter()
+                    .filter_map(|(&id, k)| (k <= p).then_some(id))
+                    .collect();
+                strip_boxes(body, &covered, &plan)
+            }) {
                 let face = body.face(f).ok_or_else(|| absent(f.into()))?;
                 let mut clear = true;
                 for (frame, b) in parts {
@@ -1644,8 +1655,7 @@ fn plan(
 /// contains the closing triangle. Adjacent spans share the connector
 /// at their common junction. Straight spokes move along their lines.
 fn strip_boxes(body: &Brep, gone: &BTreeSet<FaceId>, plan: &Plan) -> Option<Vec<(Held, Extent3d)>> {
-    if gone.len() < 2
-        || plan.edges.len() != gone.len()
+    if plan.edges.len() != gone.len()
         || !plan.fresh.is_empty()
         || !plan.caps.is_empty()
         || !plan.kept.is_empty()
@@ -1747,11 +1757,27 @@ fn strip_boxes(body: &Brep, gone: &BTreeSet<FaceId>, plan: &Plan) -> Option<Vec<
             let n = e.fins().find(|fin| fin.face != g)?.face;
             matches!(body.face(n)?.surface(), Surface::Plane(_)).then_some(n)
         };
-        let i = ring
-            .iter()
-            .position(|&u| other(u).is_some_and(|k| gone.contains(&k)))?;
-        ring.rotate_left(i);
+        let follows = |u: scx_brep::Use<'_>| {
+            let v = u.start().id();
+            let key = *plan.merges.get(&v).unwrap_or(&v);
+            plan.points.contains_key(&key).then_some(key)
+        };
+        // At a single bevel both transverse ends can meet a
+        // stationary face. Its two old endpoints must agree on one
+        // surviving corner, unlike the long sides of the strip.
+        let [first, second, ..] = ring;
+        if let (Some(a), Some(b)) = (follows(first), follows(second)) {
+            if a != b {
+                ring.rotate_left(1);
+            }
+        } else {
+            let i = ring
+                .iter()
+                .position(|&u| other(u).is_some_and(|k| gone.contains(&k)))?;
+            ring.rotate_left(i);
+        }
         let [a, r, b, s] = ring;
+        other(a)?;
         other(b)?;
         let mut walls = [other(r)?, other(s)?];
         walls.sort_unstable();
