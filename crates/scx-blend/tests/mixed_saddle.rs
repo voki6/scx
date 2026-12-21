@@ -1106,3 +1106,109 @@ fn the_transverse_tangent_keeps_its_side_up_to_a_collapsed_end() {
         assert_eq!(ribs, 1);
     }
 }
+
+/// Check the new trim against the exact placed surface, including a
+/// deformation in the interior that leaves the trim itself unchanged.
+#[test]
+fn the_placed_blend_stops_at_its_shared_trim() {
+    use scx_blend::{BlendOptions, TurnChoice, blend_with};
+    use scx_num::math::Affine;
+    let doc = Document::default();
+    let stock = scx_record::read_text(
+        include_str!("data/turned_rib.txt"),
+        &doc,
+        scx_record::Limits::default(),
+    )
+    .unwrap();
+    let ask = BlendAsk {
+        edges: vec![EdgeId::from_raw(18), EdgeId::from_raw(22)],
+        size: Size::Radius(mm(0.35)),
+        section: Section::Circle,
+    };
+    let options = BlendOptions {
+        turn: TurnChoice::Mitre,
+        ..Default::default()
+    };
+    let body = with_cx(|cx| blend_with(&stock, &[ask], &options, cx))
+        .unwrap()
+        .done
+        .body;
+    let (corner, net) = body
+        .faces()
+        .find_map(|f| match f.surface() {
+            Surface::Nurbs(n) => Some((f, n)),
+            _ => None,
+        })
+        .unwrap();
+    let (edge, wall) = corner
+        .uses()
+        .find_map(|u| {
+            let e = u.edge();
+            let other = e
+                .fins()
+                .filter_map(|fin| body.face(fin.face))
+                .find(|f| matches!(f.surface(), Surface::Procedural(_)))?;
+            Some((e, other))
+        })
+        .unwrap();
+    let pair = [(wall.id(), corner.id())];
+    let EdgeShape::Curve { curve, interval } = edge.shape() else {
+        panic!()
+    };
+    let plane = scx_curve::plane_of::plane_of(&[(curve, *interval)], doc.resolution().zone().mm())
+        .unwrap()
+        .unwrap();
+    let mut pts = net.points().clone();
+    let [x, y, z] = *pts.get(pts.nrows() - 1, 0).unwrap();
+    let n = plane.normal.as_vec();
+    let shift = n * (-0.06 * (Point3::new(x, y, z) - plane.origin).dot(n).signum());
+    let cols = pts.ncols();
+    for i in 2..6 {
+        for p in &mut pts.row_mut(i).unwrap()[cols / 3..cols * 2 / 3] {
+            p[0] += shift.x;
+            p[1] += shift.y;
+            p[2] += shift.z;
+        }
+    }
+    let mut edit = body.edit();
+    edit.face_mut(corner.id()).unwrap().surface =
+        Surface::Nurbs(std::sync::Arc::new(net.with_points(pts).unwrap()));
+    let changed = edit.finish(&doc).unwrap().0;
+    for map in [
+        Affine::translation(Vec3::ZERO),
+        Affine::translation(Vec3::new(1_000., -10., 485.4)),
+        Affine::rotation(Point3::ORIGIN, Vec3::new(1., 2., 3.), 0.51).unwrap(),
+        Affine::reflection(Point3::ORIGIN, Vec3::Y).unwrap(),
+    ] {
+        for (original, valid) in [(&body, true), (&changed, false)] {
+            let mut draft = original.edit();
+            draft.transform(&map, &doc).unwrap();
+            let out = draft.finish(&doc).unwrap().0;
+            let mut work = Budget::new(8_000_000);
+            let (bad, owed) =
+                scx_check::faces_cross_pairs(&out, &pair, &mut work, &Stop::new()).unwrap();
+            assert_eq!(bad.is_empty() && owed.is_empty(), valid);
+            if valid {
+                // The two rails and the traced ends fit in one
+                // shared allowance, without a separate pair search.
+                let mut shared = Budget::new(8192);
+                let reversed = [(corner.id(), wall.id())];
+                let (bad, owed) =
+                    scx_check::faces_cross_pairs(&out, &reversed, &mut shared, &Stop::new())
+                        .unwrap();
+                assert!(bad.is_empty() && owed.is_empty());
+                assert_eq!(shared.used(), work.used());
+                let mut limited = Budget::new(1);
+                let (bad, owed) =
+                    scx_check::faces_cross_pairs(&out, &pair, &mut limited, &Stop::new()).unwrap();
+                assert!(!bad.is_empty() || !owed.is_empty());
+                let halt = Stop::new();
+                halt.set();
+                assert!(
+                    scx_check::faces_cross_pairs(&out, &pair, &mut Budget::unlimited(), &halt)
+                        .is_err()
+                );
+            }
+        }
+    }
+}
