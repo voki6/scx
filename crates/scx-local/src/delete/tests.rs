@@ -719,3 +719,57 @@ fn near_parallel_bores_hold_a_square_frame() {
     let base = Surface::Plane(Plane::new(Frame::WORLD));
     assert!(!super::misses_boxes(&base, held, &[hull], 1e-5));
 }
+
+/// A diagnosis can spend only the part of the heal budget still
+/// available, even when a second disconnected round remains to read.
+#[test]
+fn an_incomplete_chain_diagnosis_shares_the_heal_budget() {
+    use scx_planar::{Region, Segment};
+    let p = Point2::new;
+    let doc = Document::default();
+    let profile = Region::new(
+        vec![
+            Segment::line(p(0., 0.), p(10., 0.)),
+            Segment::line(p(10., 0.), p(10., 9.)),
+            Segment::arc(p(9., 9.), p(10., 9.), p(9., 10.), Sense::Forward),
+            Segment::line(p(9., 10.), p(1., 10.)),
+            Segment::arc(p(1., 9.), p(1., 10.), p(0., 9.), Sense::Forward),
+            Segment::line(p(0., 9.), p(0., 0.)),
+        ],
+        vec![],
+        doc.resolution(),
+    )
+    .unwrap();
+    let body = scx_make::extrude(
+        &profile,
+        &upright(),
+        scx_make::Span::new(mm(0.), mm(5.)),
+        &mut PlainCx::new().cx(&doc),
+    )
+    .unwrap()
+    .body;
+    let gone: BTreeSet<_> = body
+        .faces()
+        .filter(|f| matches!(f.surface(), Surface::Cylinder(_)))
+        .map(Face::id)
+        .collect();
+    assert_eq!(gone.len(), 2);
+    let mut first = PlainCx::new();
+    let id = *gone.first().unwrap();
+    assert!(matches!(
+        crate::blend::identify(&body, id, &mut first.cx(&doc)).unwrap(),
+        crate::blend::Recognised::Found(_)
+    ));
+    let cost = first.charged();
+    assert!(cost > 0);
+    for left in [0, cost] {
+        let mut budget = Budget::new(2 * cost);
+        budget.charge(2 * cost - left).unwrap();
+        let mut plain = PlainCx::new();
+        let result =
+            super::incomplete_chain(&body, &gone, &mut budget, &mut plain.cx(&doc)).unwrap();
+        assert_eq!(result, None);
+        assert_eq!(plain.charged(), left);
+        assert_eq!(budget.remaining(), 0);
+    }
+}
