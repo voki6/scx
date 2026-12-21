@@ -36,7 +36,7 @@
 //! its centroid as a new point and the face is triangulated again, at most [`ROUNDS`] times.
 
 mod history;
-pub(crate) use history::{Bounds as TriangleBounds, Checks};
+pub(crate) use history::{Bounds as TriangleBounds, Checks, Samples};
 
 use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::collections::HashMap;
@@ -1438,6 +1438,7 @@ fn display_scale(
 /// Bounded insertion or triangle history for large display charts.
 #[derive(Default)]
 pub(crate) struct Interior {
+    pub(crate) samples: usize,
     pub(crate) previous: Option<std::sync::Arc<Checks>>,
     pub(crate) checks: Option<std::sync::Arc<Checks>>,
     pub(crate) allowance: usize,
@@ -3430,9 +3431,14 @@ pub(crate) fn refine(
     // PF2729): a point is the corner of about six triangles, and on a procedural face each
     // read is the definition's jet. On a face with creases (`s.sided`) a corner is read from
     // the side its triangle is on, so those reads were made per triangle, half the display
-    // mesh's jets on a degree 10 corner patch (PF4133). Four slots a point (160 bytes), for
-    // this face's run.
-    let mut above: Vec<[Option<Option<Vec3>>; 4]> = vec![[None; 4]; s.uv.len()];
+    // mesh's jets on a degree 10 corner patch (PF4133). Only creased faces need four slots per point.
+    let stride = if s.sided { 4 } else { 1 };
+    let mut above = vec![None; s.uv.len() * stride];
+    if !s.sided
+        && let (Some(new), Some(prev)) = (&s.interior.checks, &s.interior.previous)
+    {
+        new.restore_normals(&s.uv, prev, &mut above);
+    }
     for t in tris {
         let mut ids = [0u32; 3];
         let mut normals = [Vec3::ZERO; 3];
@@ -3509,8 +3515,8 @@ pub(crate) fn refine(
                 // sides, read the first time a triangle asks.
                 let k = usize::from(sides[0] == Approach::Below) * 2
                     + usize::from(sides[1] == Approach::Below);
-                let slot = above.get_mut(l).and_then(|a| a.get_mut(k));
-                read_once(slot, read)
+                let slot = above.get_mut(if s.sided { l * 4 + k } else { l });
+                read_once(slot, || NormalRead(read())).0
             }
             .or_else(|| {
                 surface
@@ -3578,6 +3584,11 @@ pub(crate) fn refine(
             mesh.normals.push([na, nb, nc]);
         }
         mesh.face_of.push(face_index(id));
+    }
+    if !s.sided
+        && let Some(new) = s.interior.checks.as_mut().and_then(std::sync::Arc::get_mut)
+    {
+        new.keep_normals(&s.uv, &above);
     }
     average_poles(mesh, from, &averaged).ok_or_else(lost)?;
     mesh.chord_bound
@@ -5234,6 +5245,11 @@ fn meets_box(p: Point2, q: Point2, c: Point2, (hu, hv): (f64, f64)) -> bool {
     }
     t0 < t1
 }
+
+// A surface may have no normal here. Cache that result as well;
+// the fallback then depends on the individual triangle's middle.
+#[derive(Clone, Copy)]
+struct NormalRead(Option<Vec3>);
 
 /// `read()` kept in `slot` the first time and its copy after; read every time with no slot.
 fn read_once<T: Copy>(slot: Option<&mut Option<T>>, read: impl FnOnce() -> T) -> T {

@@ -25,6 +25,7 @@ pub struct DisplayCache {
     reused: usize,
     replayed: usize,
     triangle_checks: usize,
+    lattice_points: usize,
     available: usize,
     reused_edges: usize,
     reused_edge_points: usize,
@@ -236,6 +237,13 @@ impl DisplayCache {
         self.triangle_checks
     }
 
+    /// Previously evaluated interior positions used when remeshing
+    /// sampled grids, excluding reuse of entire faces.
+    #[must_use]
+    pub const fn reused_lattice_points(&self) -> usize {
+        self.lattice_points
+    }
+
     pub(crate) fn prepare_interior(&self, face: scx_brep::FaceId, points: &mut Points) {
         points.interior.allowance = self.available;
         let prior = self
@@ -248,6 +256,7 @@ impl DisplayCache {
     }
 
     pub(crate) fn charge_interior(&mut self, points: &Points) {
+        self.lattice_points += points.interior.samples;
         if let Some(data) = &points.interior.checks {
             self.available = self.available.saturating_sub(data.len());
             self.triangle_checks += data.hits;
@@ -270,6 +279,7 @@ impl DisplayCache {
         self.reused = 0;
         self.replayed = 0;
         self.triangle_checks = 0;
+        self.lattice_points = 0;
         // Bound the additional history independently of the face count.
         self.available = if spec.min_angle().is_none() && spec.size_field().is_none() {
             65536

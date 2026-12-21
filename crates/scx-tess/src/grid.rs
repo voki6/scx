@@ -3548,6 +3548,7 @@ impl Grid {
                 .collect()
         };
         let (gu, gv) = (gaps(us), gaps(vs));
+        let mut known = crate::curved::Samples::new(s, surface);
         let mut near: Vec<[u32; 2]> = Vec::new();
         for &[a, b] in &s.segments {
             let (Some(p), Some(q)) = (s.uv.get(a as usize), s.uv.get(b as usize)) else {
@@ -3573,7 +3574,7 @@ impl Grid {
                     && clear_of(&s.uv, near_row, Point2::new(x, y), (CLEAR * du, cv))
                 {
                     let uv = Point2::new(x, y);
-                    s.push(uv, surface.point(uv), None, false);
+                    known.push(s, uv);
                 }
             }
         }

@@ -4,7 +4,7 @@
 //! appended by the initial lattice have no wire, pole or crease semantics
 //! and are exactly the surface at their parameters.
 
-use super::{Held, Point2, Rules, Surface};
+use super::{Held, NormalRead, Point2, Point3, Points, Rules, Surface, Vec3};
 use std::cmp::Ordering;
 
 // Two slots per vertex (about two triangles per point on a large grid).
@@ -45,6 +45,10 @@ pub(crate) struct Checks {
     bounds: Bounds,
     first: usize,
     points: Vec<Point2>,
+    // On sampled grids the evaluation may need the whole net or a
+    // procedural definition. Analytic points are cheaper to recompute.
+    positions: Vec<Point3>,
+    normals: Vec<Option<Vec3>>,
     buckets: Vec<[Entry; 2]>,
     pub(crate) hits: usize,
 }
@@ -62,9 +66,10 @@ impl Bounds {
     }
 }
 impl Checks {
-    pub(crate) fn prepare(s: &mut super::Points, surface: &Surface, first: usize, bounds: Bounds) {
+    pub(crate) fn prepare(s: &mut Points, surface: &Surface, first: usize, bounds: Bounds) {
         if s.shape.is_none()
             && let Some(points) = s.uv.get(first..)
+            && let Some(at) = s.at.get(first..first + points.len())
             && (513..=s.interior.allowance.min(usize::from(u16::MAX))).contains(&points.len())
         {
             s.interior.checks = Some(std::sync::Arc::new(Self {
@@ -72,6 +77,12 @@ impl Checks {
                 bounds,
                 first,
                 points: points.to_vec(),
+                positions: if matches!(bounds, Bounds::Sampled { .. }) {
+                    at.to_vec()
+                } else {
+                    Vec::new()
+                },
+                normals: Vec::new(),
                 buckets: Vec::new(),
                 hits: 0,
             }));
@@ -116,24 +127,116 @@ impl Checks {
         if self.bounds != previous.bounds || self.surface != previous.surface {
             return None;
         }
-        let mut old = previous.points.iter().enumerate().peekable();
+        let mut cursor = 0;
         let indices = self
             .points
             .iter()
-            .map(|p| {
-                while let Some(&(i, q)) = old.peek() {
-                    match q.y.total_cmp(&p.y).then_with(|| q.x.total_cmp(&p.x)) {
-                        Ordering::Less => {
-                            old.next();
-                        }
-                        Ordering::Equal => return i as u16,
-                        Ordering::Greater => break,
-                    }
-                }
-                u16::MAX
-            })
+            .map(|&p| previous.find(p, &mut cursor).map_or(u16::MAX, |i| i as u16))
             .collect();
         Some(Matches { previous, indices })
+    }
+
+    // The positions and ordinary normals depend only on the surface
+    // and exact parameters. Even a new chord may use a subset of them.
+    fn find(&self, p: Point2, cursor: &mut usize) -> Option<usize> {
+        while let Some(q) = self.points.get(*cursor) {
+            match q.y.total_cmp(&p.y).then_with(|| q.x.total_cmp(&p.x)) {
+                Ordering::Less => *cursor += 1,
+                Ordering::Equal => return Some(*cursor),
+                Ordering::Greater => break,
+            }
+        }
+        None
+    }
+
+    pub(super) fn restore_normals(
+        &self,
+        uv: &[Point2],
+        previous: &Self,
+        normals: &mut [Option<NormalRead>],
+    ) {
+        if self.positions.is_empty()
+            || previous.normals.is_empty()
+            || self.surface != previous.surface
+        {
+            return;
+        }
+        let range = self.first..self.first + self.len();
+        if let Some(now) = uv.get(range.clone())
+            && let Some(dest) = normals.get_mut(range)
+        {
+            let mut cursor = 0;
+            for (&p, n) in now.iter().zip(dest) {
+                if let Some(i) = previous.find(p, &mut cursor)
+                    && let Some(&Some(normal)) = previous.normals.get(i)
+                {
+                    *n = Some(NormalRead(Some(normal)));
+                }
+            }
+        }
+    }
+
+    // Refinement may move or drop points. Keep only direct readings
+    // at the original parameters, never per-triangle fallback normals.
+    pub(super) fn keep_normals(&mut self, uv: &[Point2], normals: &[Option<NormalRead>]) {
+        if self.positions.is_empty() {
+            return;
+        }
+        let range = self.first..self.first + self.len();
+        if let Some(now) = uv.get(range.clone())
+            && let Some(read) = normals.get(range)
+        {
+            self.normals = self
+                .points
+                .iter()
+                .zip(now)
+                .zip(read)
+                .map(|((p, q), n)| {
+                    if p.x.to_bits() == q.x.to_bits() && p.y.to_bits() == q.y.to_bits() {
+                        n.and_then(|read| read.0)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+        }
+    }
+}
+
+pub(crate) struct Samples<'a> {
+    surface: &'a Surface,
+    old: Option<std::sync::Arc<Checks>>,
+    index: usize,
+}
+
+impl<'a> Samples<'a> {
+    pub(crate) fn new(s: &Points, surface: &'a Surface) -> Self {
+        Self {
+            surface,
+            old: s
+                .interior
+                .previous
+                .as_ref()
+                .filter(|v| !v.positions.is_empty() && &v.surface == surface)
+                .cloned(),
+            index: 0,
+        }
+    }
+    pub(crate) fn push(&mut self, s: &mut Points, uv: Point2) {
+        let known = self
+            .old
+            .as_ref()
+            .and_then(|old| old.positions.get(old.find(uv, &mut self.index)?))
+            .copied();
+        if known.is_some() {
+            s.interior.samples += 1;
+        }
+        s.push(
+            uv,
+            known.unwrap_or_else(|| self.surface.point(uv)),
+            None,
+            false,
+        );
     }
 }
 

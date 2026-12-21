@@ -161,14 +161,14 @@ fn a_moving_trim_reuses_only_common_triangles_of_the_same_net() {
     let coarse = spec(0.03);
     let edge = spec(0.01).with_edge_length(mm(0.8)).unwrap();
     let floor = spec(0.01).with_angle_floor(mm(0.003)).unwrap();
-    for (body, ask, common) in [
-        (&a, &fine, false),
-        (&b, &fine, true),
-        (&a, &fine, true),
-        (&b, &floor, false),
-        (&a, &edge, false),
-        (&b, &coarse, false),
-        (&other, &coarse, false),
+    for (body, ask, common, samples) in [
+        (&a, &fine, false, Some(false)),
+        (&b, &fine, true, Some(true)),
+        (&a, &fine, true, Some(true)),
+        (&b, &floor, false, Some(true)),
+        (&a, &edge, false, None),
+        (&b, &coarse, false, None),
+        (&other, &coarse, false, Some(false)),
     ] {
         let mut fresh = Budget::unlimited();
         let full = display_mesh(body, ask, &mut fresh, &stop).unwrap();
@@ -176,8 +176,14 @@ fn a_moving_trim_reuses_only_common_triangles_of_the_same_net() {
         let got = display_mesh_cached(body, ask, &mut cache, &mut budget, &stop).unwrap();
         assert_eq!(got, full);
         assert_eq!(budget.used(), fresh.used());
+        // The floor invalidates triangle bounds, but the definition at
+        // identical grid points is independent of that threshold.
+        if let Some(reuse) = samples {
+            assert_eq!(cache.reused_lattice_points() != 0, reuse);
+        }
         if common {
             assert_eq!(cache.reused_grids(), 1);
+            assert!(cache.reused_lattice_points() > 100);
             assert!(cache.reused_triangle_checks() > 100);
             assert!(cache.reused_triangle_checks() < got.0.triangles().len());
         } else {
