@@ -5,6 +5,7 @@
 
 use super::{Held, NormalRead, Point2, Point3, Points, Read, Rules, SLACK, Surface, Vec3};
 use crate::sampled::Limits;
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -377,7 +378,26 @@ struct Site {
     constrained: bool,
 }
 
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<crate::shape::SideHasher>>;
+// Unchanged rows often need no lookup at all. Build an index only
+// when a free site moves to another slot or a centroid is requested.
+#[derive(Default)]
+struct Index(OnceCell<SiteMap>);
+type SiteMap = HashMap<(u32, u32, u32, u32), u32, BuildHasherDefault<crate::shape::SideHasher>>;
+
+impl Index {
+    fn find(&self, old: &Patch, uv: [u64; 2]) -> Option<u32> {
+        self.0
+            .get_or_init(|| {
+                old.sites
+                    .iter()
+                    .zip(0_u32..)
+                    .map(|(site, i)| (Site::key(site.uv), i))
+                    .collect()
+            })
+            .get(&Site::key(uv))
+            .copied()
+    }
+}
 
 // Group by the first vertex. A triangle can return in a different
 // order after a trim edit, so the other two indices remain ordered.
@@ -404,7 +424,7 @@ struct Patch {
 
 pub(super) struct Pass {
     old: Option<Arc<Checks>>,
-    index: Map<(u32, u32, u32, u32), u32>,
+    index: Index,
     earlier: Vec<u16>,
     next: Checks,
     same_wire: bool,
@@ -450,18 +470,13 @@ impl Pass {
         patch.size = size;
         patch.rows = s.uv.len().min(limit);
         patch.tests.reserve((3 * s.uv.len()).min(limit * 3));
-        let mut index = Map::default();
         let mut same_wire = false;
         if let Some(p) = old.as_ref().and_then(|v| v.patch.as_ref()) {
-            index.reserve(p.sites.len());
-            for (i, site) in (0u32..).zip(&p.sites) {
-                index.insert(Site::key(site.uv), i);
-            }
             same_wire = p.segments == s.segments;
         }
         Some(Self {
             old,
-            index,
+            index: Index::default(),
             earlier: Vec::new(),
             next,
             same_wire,
@@ -470,12 +485,12 @@ impl Pass {
         })
     }
     // Centroids are not in row order. The exact parameter index
-    // already built for matching triangles covers these points too.
+    // used for matching triangles covers these points too.
     pub(super) fn point(&self, uv: Point2) -> Option<Point3> {
         let old = self.old.as_ref()?;
-        let i = *self
+        let i = self
             .index
-            .get(&Site::key([uv.x.to_bits(), uv.y.to_bits()]))? as usize;
+            .find(old.patch.as_ref()?, [uv.x.to_bits(), uv.y.to_bits()])? as usize;
         if i < old.first {
             return None;
         }
@@ -522,8 +537,10 @@ impl Pass {
             for (i, site) in p.sites.iter().enumerate().skip(start) {
                 let found = (if prev.sites.get(i) == Some(site) {
                     Some(i as u32)
+                } else if site.constrained {
+                    None
                 } else {
-                    self.index.get(&Site::key(site.uv)).copied()
+                    self.index.find(prev, site.uv)
                 })
                 .filter(|&j| {
                     (!site.constrained || (self.same_wire && i == j as usize))
@@ -656,7 +673,9 @@ mod tests {
         assert_eq!(samples.known(p), Some(surface.point(p)));
         assert!(samples.known(extra).is_none());
         let next = begin(&mut s, 0.012, 0.);
+        assert!(next.index.0.get().is_none());
         assert_eq!(next.point(extra), Some(surface.point(extra)));
+        assert!(next.index.0.get().is_some());
         assert!(next.point(Point2::new(0., 0.)).is_none());
         next.finish(&mut s);
         let old = s.interior.previous.as_ref().unwrap();
