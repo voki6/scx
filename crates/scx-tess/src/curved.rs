@@ -1383,6 +1383,43 @@ struct Seed {
     held: Option<(u64, Triangulation)>,
 }
 
+// A bound can compare several sags with the chord before it returns.
+// The shared bound callback is read synchronously by the refinement walk.
+pub(crate) struct Comparisons {
+    passed: AtomicU64,
+    failed: AtomicU64,
+}
+
+impl Comparisons {
+    fn new() -> Self {
+        Self {
+            passed: AtomicU64::new(0),
+            failed: AtomicU64::new(f64::INFINITY.to_bits()),
+        }
+    }
+
+    fn reset(&self) {
+        self.passed.store(0, Ordering::Relaxed);
+        self.failed
+            .store(f64::INFINITY.to_bits(), Ordering::Relaxed);
+    }
+
+    fn limits(&self) -> crate::sampled::Limits {
+        crate::sampled::Limits {
+            passed: f64::from_bits(self.passed.load(Ordering::Relaxed)),
+            failed: f64::from_bits(self.failed.load(Ordering::Relaxed)),
+        }
+    }
+
+    fn include(&self, sag: f64, held: bool) {
+        if held && sag.to_bits() > self.passed.load(Ordering::Relaxed) {
+            self.passed.store(sag.to_bits(), Ordering::Relaxed);
+        } else if !held && sag.to_bits() < self.failed.load(Ordering::Relaxed) {
+            self.failed.store(sag.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
 /// With an unchanged boundary, these are the remaining decisions of
 /// a structured display. Record both accepted and rejected refinements.
 #[derive(Clone, Copy, Debug)]
@@ -2188,20 +2225,16 @@ pub(crate) fn curved_face(
     {
         Checks::prepare(s, surface, first, TriangleBounds::analytic(rules));
     }
-    // Refinement shares a read-only callback. Record only extrema, with
-    // no locks or allocations in the per-triangle path. Sag is nonnegative.
-    let passed = AtomicU64::new(0);
-    let failed = AtomicU64::new(f64::INFINITY.to_bits());
+    let tests = Comparisons::new();
     let track = s.spacing.is_some() && pole_read.get().is_none();
-    let record = track || s.interior.checks.is_some();
+    // Structured grids need one interval for the entire chart. Other
+    // analytic charts can keep separate comparisons for each triangle.
+    let per_triangle = s.interior.checks.as_ref().is_some_and(|c| c.has_patch());
+    let record = track || per_triangle;
     let holds = |sag: f64| {
         let held = sag <= rules.chord * (1.0 + SLACK);
         if record && sag > 0. {
-            if held && sag.to_bits() > passed.load(Ordering::Relaxed) {
-                passed.fetch_max(sag.to_bits(), Ordering::Relaxed);
-            } else if !held && sag.to_bits() < failed.load(Ordering::Relaxed) {
-                failed.fetch_min(sag.to_bits(), Ordering::Relaxed);
-            }
+            tests.include(sag, held);
         }
         held
     };
@@ -2250,6 +2283,7 @@ pub(crate) fn curved_face(
         chord,
         bound,
         &side,
+        per_triangle.then_some(&tests),
         sampled,
         rules.zone,
         fallback,
@@ -2261,13 +2295,7 @@ pub(crate) fn curved_face(
     if let Some(o) = s.over.as_mut() {
         o.basis = rules.cap_basis.as_deref().copied();
     }
-    let tests = crate::sampled::Limits {
-        passed: f64::from_bits(passed.into_inner()),
-        failed: f64::from_bits(failed.into_inner()),
-    };
-    if let Some(checks) = s.interior.checks.as_mut().and_then(std::sync::Arc::get_mut) {
-        checks.include(tests);
-    }
+    let tests = tests.limits();
     if pole_read.get().is_none()
         && let Some(spacing) = s.spacing
     {
@@ -2830,6 +2858,7 @@ pub(crate) fn refine(
     chord: Length,
     bound: &dyn Fn(&Corners) -> Option<Held>,
     side: &SideFails<'_>,
+    comparisons: Option<&Comparisons>,
     rims: bool,
     zone: f64,
     fallback: Option<&dyn Fn(&mut Points)>,
@@ -2947,7 +2976,7 @@ pub(crate) fn refine(
     // ended the rounds.
     let seeds = s.uv.len();
     let mut initial = s.interior.checks.take();
-    let mut pass = history::Pass::take(s, &mut initial, size);
+    let mut pass = comparisons.and_then(|_| history::Pass::take(s, &mut initial, size));
     let mut failing: Vec<[u32; 3]> = Vec::new();
     let mut capped;
     'mesh: loop {
@@ -3045,8 +3074,18 @@ pub(crate) fn refine(
                         continue;
                     }
                 }
-                let decision = if let Some(h) = pass.as_mut().and_then(|v| v.get(*t)) {
-                    h
+                let decision = if let (Some(v), Some(tests)) = (pass.as_mut(), comparisons) {
+                    let (reading, interval) = if let Some(hit) = v.get(*t) {
+                        hit
+                    } else {
+                        // A cone may reject a midpoint before a tighter
+                        // bound passes. Keep both tests with this triangle.
+                        tests.reset();
+                        let read = reader.read(s, *t, &mut l.boundary).ok_or_else(lost)?;
+                        (read, tests.limits())
+                    };
+                    v.keep(*t, &reading, interval);
+                    reading
                 } else if let (Some(old), Some(w)) = (&earlier, writer.as_mut())
                     && let Some(h) = old.lookup(w, *t)
                 {
@@ -3055,9 +3094,6 @@ pub(crate) fn refine(
                 } else {
                     reader.read(s, *t, &mut l.boundary).ok_or_else(lost)?
                 };
-                if let Some(v) = pass.as_mut() {
-                    v.keep(*t, &decision);
-                }
                 match decision {
                     Read::Holds(h) => {
                         l.fresh.push((*t, h));
@@ -6407,6 +6443,7 @@ mod tests {
                     rules.bound(surface, c)
                 },
                 &|c, i, j| rules.side_fails(surface, c, i, j),
+                None,
                 false,
                 rules.zone,
                 None,
@@ -6513,6 +6550,7 @@ mod tests {
                 mm(chord),
                 &bound,
                 reader.side,
+                None,
                 sampled,
                 rules.zone,
                 Some(&|_| panic!("a strip never lays the lattice")),

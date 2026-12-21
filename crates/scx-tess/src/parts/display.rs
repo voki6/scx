@@ -601,6 +601,33 @@ mod tests {
     }
 
     #[test]
+    fn changing_chord_keeps_independent_triangle_decisions() {
+        use scx_testkit::bodies::made::cut_sphere;
+        let doc = Document::default();
+        let mm = Length::from_mm;
+        let cut = |y| {
+            cut_sphere(&Frame::WORLD, mm(10.), mm(y), &doc)
+                .unwrap()
+                .body
+        };
+        let (a, b) = (cut(6.), cut(5.9));
+        let stop = Stop::new();
+        let mut cache = DisplayCache::default();
+        let mut counts = Vec::new();
+        for (body, chord) in [(&a, 0.01), (&b, 0.0102), (&a, 0.0099), (&b, 0.01)] {
+            let spec = TessSpec::new(mm(chord), doc.resolution()).unwrap();
+            let mut fresh = Budget::unlimited();
+            let expected = display_mesh(body, &spec, &mut fresh, &stop).unwrap();
+            let mut budget = Budget::new(fresh.used());
+            let got = display_mesh_cached(body, &spec, &mut cache, &mut budget, &stop).unwrap();
+            assert_eq!(got, expected);
+            assert_eq!(fresh.used(), budget.used());
+            counts.push(cache.reused_triangle_checks());
+        }
+        assert!(counts.into_iter().skip(1).all(|n| n > 100));
+    }
+
+    #[test]
     fn moving_a_trim_only_rechecks_changed_lattice_triangles() {
         use scx_testkit::bodies::made::cut_sphere;
         let doc = Document::default();

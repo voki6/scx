@@ -69,13 +69,17 @@ impl Bounds {
         }
     }
 }
+// Allow the initial lattice to use the whole site budget too. If a
+// chart grows past it, only the retained prefix can supply a hit.
+const PATCH_SITES: usize = 8192;
+
 impl Checks {
     pub(crate) fn prepare(s: &mut Points, surface: &Surface, first: usize, bounds: Bounds) {
         // For moderate charts retain all corner inputs through refinement.
         // On larger charts use the compact initial row index below.
         if s.shape.is_none()
             && matches!(bounds, Bounds::Analytic { .. })
-            && (193..=s.interior.allowance.min(4096)).contains(&s.uv.len())
+            && (193..=s.interior.allowance.min(PATCH_SITES)).contains(&s.uv.len())
             && s.segments.len() <= 2 * s.uv.len()
         {
             s.interior.checks = Some(Arc::new(Self {
@@ -112,25 +116,20 @@ impl Checks {
         }
     }
 
-    pub(super) fn include(&mut self, tests: Limits) {
-        if let Some(p) = self.patch.as_mut() {
-            p.limits.passed = p.limits.passed.max(tests.passed);
-            p.limits.failed = p.limits.failed.min(tests.failed);
-        }
+    pub(super) fn has_patch(&self) -> bool {
+        self.patch.is_some()
     }
 
-    fn covers(&self, mut next: Bounds) -> bool {
-        let Some(p) = &self.patch else {
-            return false;
-        };
+    // Geometry and every bound except the chord must still agree. Each
+    // stored reading carries its own interval of equivalent chord limits.
+    fn compatible(&self, mut next: Bounds) -> bool {
         let (Bounds::Analytic { chord: old, .. }, Bounds::Analytic { chord, .. }) =
             (self.bounds, &mut next)
         else {
             return false;
         };
-        let limit = *chord * (1. + SLACK);
         *chord = old;
-        self.bounds == next && p.limits.accepts(limit)
+        self.bounds == next
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -319,21 +318,34 @@ struct Site {
 
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<crate::shape::SideHasher>>;
 
+// Group by the first vertex. A triangle can return in a different
+// order after a trim edit, so the other two indices remain ordered.
+// The patch holds at most 8,192 sites and three readings per site.
+#[derive(Debug)]
+struct Reading {
+    tail: [u16; 2],
+    next: u16,
+    leans: Option<bool>,
+    sag: f64,
+    limits: Limits,
+}
+
 #[derive(Debug, Default)]
 struct Patch {
     sites: Vec<Site>,
     segments: Vec<[u32; 2]>,
-    tests: Map<(u32, u32, u32), Option<Held>>,
+    heads: Vec<u16>,
+    tests: Vec<Reading>,
     size: f64,
-    limits: Limits,
 }
 
 pub(super) struct Pass {
     old: Option<Arc<Checks>>,
     index: Map<(u32, u32, u32, u32), u32>,
-    earlier: Vec<u32>,
+    earlier: Vec<u16>,
     next: Checks,
     same_wire: bool,
+    threshold: f64,
     limit: usize,
 }
 
@@ -351,13 +363,16 @@ impl Pass {
     pub(super) fn take(s: &Points, initial: &mut Option<Arc<Checks>>, size: f64) -> Option<Self> {
         initial.as_ref()?.patch.as_ref()?;
         let mut next = Arc::try_unwrap(initial.take()?).ok()?;
+        let Bounds::Analytic { chord, .. } = next.bounds else {
+            return None;
+        };
         let old = s
             .interior
             .previous
             .as_ref()
-            .filter(|v| v.surface == next.surface && v.covers(next.bounds))
+            .filter(|v| v.surface == next.surface && v.compatible(next.bounds))
             .cloned();
-        let limit = s.interior.allowance.min(8192);
+        let limit = s.interior.allowance.min(PATCH_SITES);
         let patch = next.patch.as_mut()?;
         patch.segments.clone_from(&s.segments);
         patch.size = size;
@@ -365,9 +380,6 @@ impl Pass {
         let mut index = Map::default();
         let mut same_wire = false;
         if let Some(p) = old.as_ref().and_then(|v| v.patch.as_ref()) {
-            // Some original comparisons may not run this time. Keep
-            // their interval so a sequence of small edits cannot drift.
-            patch.limits = p.limits;
             index.reserve(p.sites.len());
             for (i, site) in (0u32..).zip(&p.sites) {
                 index.insert(site.key(), i);
@@ -380,6 +392,7 @@ impl Pass {
             earlier: Vec::new(),
             next,
             same_wire,
+            threshold: chord * (1. + SLACK),
             limit,
         })
     }
@@ -407,6 +420,7 @@ impl Pass {
                 constrained: false,
             });
         }
+        p.heads.resize(end, u16::MAX);
         if start == 0 {
             for &v in s.segments.iter().flatten() {
                 if let Some(site) = p.sites.get_mut(v as usize) {
@@ -430,33 +444,62 @@ impl Pass {
                         && (!site.pole || p.size == prev.size)
                         && prev.sites.get(j as usize) == Some(site)
                 });
-                self.earlier.push(found.unwrap_or(u32::MAX));
+                self.earlier.push(found.map_or(u16::MAX, |v| v as u16));
             }
         }
         Some(())
     }
-    pub(super) fn get(&mut self, t: [u32; 3]) -> Option<Read> {
+    pub(super) fn get(&mut self, t: [u32; 3]) -> Option<(Read, Limits)> {
         let prev = self.old.as_ref()?.patch.as_ref()?;
         let [a, b, c] = t;
         let id = |v: u32| self.earlier.get(v as usize).copied();
-        let test = prev.tests.get(&(id(a)?, id(b)?, id(c)?))?;
-        if test.is_some() {
-            self.next.hits += 1;
+        let mut at = *prev.heads.get(usize::from(id(a)?))?;
+        let tail = [id(b)?, id(c)?];
+        // A high-valence pole cannot make lookup quadratic. A longer
+        // walk is just a miss and the ordinary bound runs again.
+        for _ in 0..16 {
+            let item = prev.tests.get(usize::from(at))?;
+            if item.tail == tail {
+                if !item.limits.accepts(self.threshold) {
+                    return None;
+                }
+                let read = if let Some(leans) = item.leans {
+                    self.next.hits += 1;
+                    Read::Holds(Held {
+                        sag: item.sag,
+                        leans,
+                    })
+                } else {
+                    Read::Fails
+                };
+                return Some((read, item.limits));
+            }
+            at = item.next;
         }
-        Some(test.map_or(Read::Fails, Read::Holds))
+        None
     }
-    pub(super) fn keep(&mut self, t: [u32; 3], read: &Read) {
+    pub(super) fn keep(&mut self, t: [u32; 3], read: &Read, limits: Limits) {
         let Some(p) = self.next.patch.as_mut() else {
             return;
         };
         let [a, b, c] = t;
         if p.tests.len() < 3 * p.sites.len() && (a.max(b).max(c) as usize) < p.sites.len() {
-            let h = match read {
-                Read::Holds(h) => Some(*h),
-                Read::Fails => None,
+            let (leans, sag) = match read {
+                Read::Holds(h) => (Some(h.leans), h.sag),
+                Read::Fails => (None, 0.),
                 Read::Cut(_) => return,
             };
-            p.tests.insert((a, b, c), h);
+            if let Some(head) = p.heads.get_mut(a as usize) {
+                let next = *head;
+                *head = p.tests.len() as u16;
+                p.tests.push(Reading {
+                    tail: [b as u16, c as u16],
+                    next,
+                    leans,
+                    sag,
+                    limits,
+                });
+            }
         }
     }
     pub(super) fn finish(self, s: &mut Points) {
@@ -515,27 +558,32 @@ mod tests {
             sag: 0.005,
             leans: false,
         });
-        first.keep([0, 1, 2], &ok);
-        first.keep([1, 2, 3], &ok);
-        first.keep([2, 4, 5], &Read::Fails);
-        first.keep([3, 5, 4], &Read::Cut(Vec::new()));
+        first.keep([0, 1, 2], &ok, Limits::default());
+        first.keep([1, 2, 3], &ok, Limits::default());
+        first.keep([2, 4, 5], &Read::Fails, Limits::default());
+        first.keep([3, 5, 4], &Read::Cut(Vec::new()), Limits::default());
         s.push(Point2::new(0.2, 0.5), Point3::new(1., 2., 3.), None, false);
         first.extend(&s).unwrap();
-        first.keep([3, 4, 200], &ok);
+        first.keep(
+            [3, 4, 200],
+            &ok,
+            Limits {
+                passed: 0.008,
+                failed: 0.012,
+            },
+        );
         first.finish(&mut s);
-        let mut prior = s.interior.checks.take().unwrap();
-        Arc::get_mut(&mut prior).unwrap().include(Limits {
-            passed: 0.008,
-            failed: 0.012,
-        });
+        let prior = s.interior.checks.take().unwrap();
         s.interior.previous = Some(prior);
         let mut next = begin(&mut s, 0.011, 2.);
-        assert!(matches!(next.get([0, 1, 2]), Some(Read::Holds(_))));
-        assert!(matches!(next.get([2, 4, 5]), Some(Read::Fails)));
+        assert!(matches!(next.get([0, 1, 2]), Some((Read::Holds(_), _))));
+        assert!(matches!(next.get([2, 4, 5]), Some((Read::Fails, _))));
         assert!(next.get([3, 5, 4]).is_none());
         assert!(next.get([4, 200, 3]).is_none());
         assert!(next.get([3, 4, 200]).is_some());
-        next.keep([3, 4, 200], &ok);
+        let (hit, interval) = next.get([3, 4, 200]).unwrap();
+        next.keep([3, 4, 200], &hit, interval);
+        next.keep([1, 2, 3], &ok, Limits::default());
         next.finish(&mut s);
         let intermediate = s.interior.checks.take();
         let mut smaller = begin(&mut s, 0.01, 1.);
@@ -558,6 +606,14 @@ mod tests {
         s.interior.previous = intermediate;
         assert!(begin(&mut s, 0.009, 2.).get([3, 4, 199]).is_some());
         assert!(begin(&mut s, 0.007, 2.).get([3, 4, 199]).is_none());
-        assert!(begin(&mut s, 0.013, 2.).get([3, 4, 199]).is_none());
+        // The chord crosses the failed threshold of one triangle.
+        // Another reading on the same face is still valid.
+        let mut coarse = begin(&mut s, 0.013, 2.);
+        assert!(coarse.get([3, 4, 199]).is_none());
+        assert!(coarse.get([1, 2, 3]).is_none());
+        s.segments.push([2, 0]);
+        let mut coarse = begin(&mut s, 0.013, 2.);
+        assert!(coarse.get([3, 4, 199]).is_none());
+        assert!(coarse.get([1, 2, 3]).is_some());
     }
 }

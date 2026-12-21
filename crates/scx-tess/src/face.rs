@@ -2199,6 +2199,7 @@ fn grid_face(
         chord,
         bound,
         &side,
+        None,
         grid.is_sampled(),
         grid.zone,
         None,
@@ -2372,6 +2373,7 @@ fn shaped_plane_face(
         // gets a point.
         bound,
         &|_, _, _| false,
+        None,
         false,
         zone,
         None,
