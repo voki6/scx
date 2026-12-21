@@ -103,11 +103,7 @@ impl Checks {
                 bounds,
                 first,
                 points: points.to_vec(),
-                positions: if matches!(bounds, Bounds::Sampled { .. }) {
-                    at.to_vec()
-                } else {
-                    Vec::new()
-                },
+                positions: at.to_vec(),
                 normals: Vec::new(),
                 buckets: Vec::new(),
                 hits: 0,
@@ -196,14 +192,32 @@ impl Checks {
 
     pub(super) fn restore_normals(
         &self,
-        uv: &[Point2],
+        s: &Points,
         previous: &Self,
         normals: &mut [Option<NormalRead>],
     ) {
-        if self.positions.is_empty()
-            || previous.normals.is_empty()
-            || self.surface != previous.surface
-        {
+        if previous.normals.is_empty() || self.surface != previous.surface {
+            return;
+        }
+        let uv = &s.uv;
+        if let Some(patch) = &self.patch {
+            // A fold can still move a point after the refinement walk.
+            for (((site, &prior), &p), n) in patch
+                .sites
+                .iter()
+                .zip(&s.interior.indices)
+                .zip(uv)
+                .zip(normals)
+            {
+                if site.matches(p)
+                    && let Some(&Some(normal)) = previous.normals.get(usize::from(prior))
+                {
+                    *n = Some(NormalRead(Some(normal)));
+                }
+            }
+            return;
+        }
+        if self.positions.is_empty() {
             return;
         }
         let range = self.first..self.first + self.len();
@@ -224,6 +238,22 @@ impl Checks {
     // Refinement may move or drop points. Keep only direct readings
     // at the original parameters, never per-triangle fallback normals.
     pub(super) fn keep_normals(&mut self, uv: &[Point2], normals: &[Option<NormalRead>]) {
+        if let Some(patch) = &self.patch {
+            self.normals = patch
+                .sites
+                .iter()
+                .zip(uv)
+                .zip(normals)
+                .map(|((site, &p), n)| {
+                    if !site.pole && site.matches(p) {
+                        n.and_then(|r| r.0)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            return;
+        }
         if self.positions.is_empty() {
             return;
         }
@@ -256,23 +286,42 @@ pub(crate) struct Samples<'a> {
 
 impl<'a> Samples<'a> {
     pub(crate) fn new(s: &Points, surface: &'a Surface) -> Self {
+        let old = s
+            .interior
+            .previous
+            .as_ref()
+            .filter(|v| (v.has_patch() || !v.positions.is_empty()) && &v.surface == surface)
+            .cloned();
+        let index = old
+            .as_ref()
+            .filter(|v| v.has_patch())
+            .map_or(0, |v| v.first);
         Self {
             surface,
-            old: s
-                .interior
-                .previous
-                .as_ref()
-                .filter(|v| !v.positions.is_empty() && &v.surface == surface)
-                .cloned(),
-            index: 0,
+            old,
+            index,
         }
     }
+    // Only the original lattice has row order. A seam or a later
+    // insertion can share its parameters without being a grid sample.
+    fn known(&mut self, uv: Point2) -> Option<Point3> {
+        let old = self.old.as_ref()?;
+        if let Some(patch) = &old.patch {
+            while self.index < patch.rows {
+                let v = patch.sites.get(self.index)?;
+                let [x, y] = v.uv.map(f64::from_bits);
+                match y.total_cmp(&uv.y).then_with(|| x.total_cmp(&uv.x)) {
+                    Ordering::Less => self.index += 1,
+                    Ordering::Equal => return v.point(),
+                    Ordering::Greater => return None,
+                }
+            }
+            return None;
+        }
+        old.positions.get(old.find(uv, &mut self.index)?).copied()
+    }
     pub(crate) fn push(&mut self, s: &mut Points, uv: Point2) {
-        let known = self
-            .old
-            .as_ref()
-            .and_then(|old| old.positions.get(old.find(uv, &mut self.index)?))
-            .copied();
+        let known = self.known(uv);
         if known.is_some() {
             s.interior.samples += 1;
         }
@@ -333,6 +382,7 @@ struct Reading {
 #[derive(Debug, Default)]
 struct Patch {
     sites: Vec<Site>,
+    rows: usize,
     segments: Vec<[u32; 2]>,
     heads: Vec<u16>,
     tests: Vec<Reading>,
@@ -350,8 +400,17 @@ pub(super) struct Pass {
 }
 
 impl Site {
-    fn key(self) -> (u32, u32, u32, u32) {
-        let [a, b] = self.uv;
+    fn matches(&self, p: Point2) -> bool {
+        self.uv == [p.x.to_bits(), p.y.to_bits()]
+    }
+    fn point(&self) -> Option<Point3> {
+        if self.edge || self.pole || self.constrained {
+            return None;
+        }
+        let [x, y, z] = self.xyz.map(f64::from_bits);
+        Some(Point3::new(x, y, z))
+    }
+    fn key([a, b]: [u64; 2]) -> (u32, u32, u32, u32) {
         (a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32)
     }
 }
@@ -376,13 +435,14 @@ impl Pass {
         let patch = next.patch.as_mut()?;
         patch.segments.clone_from(&s.segments);
         patch.size = size;
+        patch.rows = s.uv.len().min(limit);
         patch.tests.reserve((3 * s.uv.len()).min(limit * 3));
         let mut index = Map::default();
         let mut same_wire = false;
         if let Some(p) = old.as_ref().and_then(|v| v.patch.as_ref()) {
             index.reserve(p.sites.len());
             for (i, site) in (0u32..).zip(&p.sites) {
-                index.insert(site.key(), i);
+                index.insert(Site::key(site.uv), i);
             }
             same_wire = p.segments == s.segments;
         }
@@ -396,6 +456,19 @@ impl Pass {
             limit,
         })
     }
+    // Centroids are not in row order. The exact parameter index
+    // already built for matching triangles covers these points too.
+    pub(super) fn point(&self, uv: Point2) -> Option<Point3> {
+        let old = self.old.as_ref()?;
+        let i = *self
+            .index
+            .get(&Site::key([uv.x.to_bits(), uv.y.to_bits()]))? as usize;
+        if i < old.first {
+            return None;
+        }
+        old.patch.as_ref()?.sites.get(i)?.point()
+    }
+
     pub(super) fn started(&self) -> bool {
         self.next
             .patch
@@ -437,7 +510,7 @@ impl Pass {
                 let found = (if prev.sites.get(i) == Some(site) {
                     Some(i as u32)
                 } else {
-                    self.index.get(&site.key()).copied()
+                    self.index.get(&Site::key(site.uv)).copied()
                 })
                 .filter(|&j| {
                     (!site.constrained || (self.same_wire && i == j as usize))
@@ -503,6 +576,7 @@ impl Pass {
         }
     }
     pub(super) fn finish(self, s: &mut Points) {
+        s.interior.indices = self.earlier;
         s.interior.checks = Some(Arc::new(self.next));
     }
 }
@@ -537,6 +611,53 @@ mod tests {
         let mut pass = Pass::take(s, &mut initial, size).unwrap();
         pass.extend(s).unwrap();
         pass
+    }
+
+    #[test]
+    fn analytic_samples_exclude_wire_points_and_stale_normals() {
+        let surface = Surface::from(
+            scx_surface::Sphere::new(Frame::WORLD, Length::from_mm(1.), Sense::Forward).unwrap(),
+        );
+        let mut s = Points::default();
+        s.interior.allowance = 1024;
+        for i in 0..200u32 {
+            let p = Point2::new(f64::from(i) / 256., 0.);
+            s.push(p, surface.point(p), (i < 3).then_some(i), false);
+        }
+        let mut first = begin(&mut s, 0.01, 0.);
+        let extra = Point2::new(0.7, 0.5);
+        s.push(extra, surface.point(extra), None, false);
+        first.extend(&s).unwrap();
+        first.finish(&mut s);
+        let mut history = s.interior.checks.take().unwrap();
+        let mut readings = vec![None; s.uv.len()];
+        let p = Point2::new(0.5, 0.);
+        *readings.get_mut(128).unwrap() = Some(NormalRead(Some(Vec3::Y)));
+        Arc::get_mut(&mut history)
+            .unwrap()
+            .keep_normals(&s.uv, &readings);
+        s.interior.previous = Some(history);
+        let mut samples = Samples::new(&s, &surface);
+        assert!(samples.known(Point2::new(0., 0.)).is_none());
+        assert!(samples.known(Point2::new(0.5, -0.)).is_none());
+        assert_eq!(samples.known(p), Some(surface.point(p)));
+        assert!(samples.known(extra).is_none());
+        let next = begin(&mut s, 0.012, 0.);
+        assert_eq!(next.point(extra), Some(surface.point(extra)));
+        assert!(next.point(Point2::new(0., 0.)).is_none());
+        next.finish(&mut s);
+        let old = s.interior.previous.as_ref().unwrap();
+        let new = s.interior.checks.as_ref().unwrap();
+        readings.fill(None);
+        new.restore_normals(&s, old, &mut readings);
+        assert_eq!(
+            readings.get(128).copied().flatten().and_then(|r| r.0),
+            Some(Vec3::Y)
+        );
+        readings.fill(None);
+        s.uv.get_mut(128).unwrap().x += 1e-12;
+        new.restore_normals(&s, old, &mut readings);
+        assert!(readings.get(128).unwrap().is_none());
     }
 
     #[test]

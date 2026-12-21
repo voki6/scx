@@ -1476,6 +1476,7 @@ fn display_scale(
 #[derive(Default)]
 pub(crate) struct Interior {
     pub(crate) samples: usize,
+    indices: Vec<u16>,
     pub(crate) previous: Option<std::sync::Arc<Checks>>,
     pub(crate) checks: Option<std::sync::Arc<Checks>>,
     pub(crate) allowance: usize,
@@ -3347,7 +3348,11 @@ pub(crate) fn refine(
                 }));
             }
             for g in added {
-                s.push(g, surface.point(g), None, false);
+                let at = pass
+                    .as_ref()
+                    .and_then(|v| v.point(g))
+                    .unwrap_or_else(|| surface.point(g));
+                s.push(g, at, None, false);
             }
         }
         if let Some(min) = shaping {
@@ -3503,7 +3508,7 @@ pub(crate) fn refine(
     if !s.sided
         && let (Some(new), Some(prev)) = (&s.interior.checks, &s.interior.previous)
     {
-        new.restore_normals(&s.uv, prev, &mut above);
+        new.restore_normals(s, prev, &mut above);
     }
     for t in tris {
         let mut ids = [0u32; 3];
@@ -5061,6 +5066,7 @@ fn division_grid(rules: &Rules, surface: &Surface, lo: Point2, hi: Point2, s: &m
     if lu.is_empty() || lv.is_empty() {
         return;
     }
+    let mut samples = Samples::new(s, surface);
     let mut near = Vec::new();
     for &(y, gv) in &lv {
         let cv = CLEAR * gv;
@@ -5076,7 +5082,7 @@ fn division_grid(rules: &Rules, surface: &Surface, lo: Point2, hi: Point2, s: &m
                 && clear_of(&s.uv, &near, Point2::new(x, y), (CLEAR * gu, cv))
             {
                 let uv = Point2::new(x, y);
-                s.push(uv, surface.point(uv), None, false);
+                samples.push(s, uv);
             }
         }
     }
@@ -5193,6 +5199,7 @@ fn place(
     s: &mut Points,
 ) {
     let span_u = phi1 - phi0;
+    let mut samples = Samples::new(s, surface);
     let mut near = Vec::new();
     for (r, &(y, dy, dphi)) in rows.iter().enumerate() {
         let dphi = if rules.ask.is_set() {
@@ -5227,7 +5234,7 @@ fn place(
                 && clear_of(&s.uv, &near, Point2::new(x, y), (cu, cv))
             {
                 let uv = Point2::new(x, y);
-                s.push(uv, surface.point(uv), None, false);
+                samples.push(s, uv);
             }
         }
     }

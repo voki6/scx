@@ -622,6 +622,9 @@ mod tests {
             let got = display_mesh_cached(body, &spec, &mut cache, &mut budget, &stop).unwrap();
             assert_eq!(got, expected);
             assert_eq!(fresh.used(), budget.used());
+            if !counts.is_empty() {
+                assert!(cache.reused_lattice_points() > 0);
+            }
             counts.push(cache.reused_triangle_checks());
         }
         assert!(counts.into_iter().skip(1).all(|n| n > 100));
