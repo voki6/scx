@@ -1,11 +1,14 @@
 // Written for solidcorex. Apache-2.0.
-//! Reuse accepted interior triangle readings across edits of a curved
-//! face. Rebuild the boundary and triangulation normally. Only points
-//! appended by the initial lattice have no wire, pole or crease semantics
-//! and are exactly the surface at their parameters.
+//! Keep local triangle readings through trim edits. Sampled nets use a
+//! compact lattice index. Analytic displays can also revisit triangles
+//! from later rounds and points on a wire, with their full input state.
 
-use super::{Held, NormalRead, Point2, Point3, Points, Rules, Surface, Vec3};
+use super::{Held, NormalRead, Point2, Point3, Points, Read, Rules, SLACK, Surface, Vec3};
+use crate::sampled::Limits;
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+use std::sync::Arc;
 
 // Two slots per vertex (about two triangles per point on a large grid).
 // Overflow is just a miss. Keep the actual order, even the first corner:
@@ -51,6 +54,7 @@ pub(crate) struct Checks {
     normals: Vec<Option<Vec3>>,
     buckets: Vec<[Entry; 2]>,
     pub(crate) hits: usize,
+    patch: Option<Box<Patch>>,
 }
 
 impl Bounds {
@@ -67,12 +71,30 @@ impl Bounds {
 }
 impl Checks {
     pub(crate) fn prepare(s: &mut Points, surface: &Surface, first: usize, bounds: Bounds) {
+        // For moderate charts retain all corner inputs through refinement.
+        // On larger charts use the compact initial row index below.
         if s.shape.is_none()
+            && matches!(bounds, Bounds::Analytic { .. })
+            && (193..=s.interior.allowance.min(4096)).contains(&s.uv.len())
+            && s.segments.len() <= 2 * s.uv.len()
+        {
+            s.interior.checks = Some(Arc::new(Self {
+                surface: surface.clone(),
+                bounds,
+                first,
+                points: Vec::new(),
+                positions: Vec::new(),
+                normals: Vec::new(),
+                buckets: Vec::new(),
+                hits: 0,
+                patch: Some(Box::default()),
+            }));
+        } else if s.shape.is_none()
             && let Some(points) = s.uv.get(first..)
             && let Some(at) = s.at.get(first..first + points.len())
             && (513..=s.interior.allowance.min(usize::from(u16::MAX))).contains(&points.len())
         {
-            s.interior.checks = Some(std::sync::Arc::new(Self {
+            s.interior.checks = Some(Arc::new(Self {
                 surface: surface.clone(),
                 bounds,
                 first,
@@ -85,12 +107,36 @@ impl Checks {
                 normals: Vec::new(),
                 buckets: Vec::new(),
                 hits: 0,
+                patch: None,
             }));
         }
     }
 
+    pub(super) fn include(&mut self, tests: Limits) {
+        if let Some(p) = self.patch.as_mut() {
+            p.limits.passed = p.limits.passed.max(tests.passed);
+            p.limits.failed = p.limits.failed.min(tests.failed);
+        }
+    }
+
+    fn covers(&self, mut next: Bounds) -> bool {
+        let Some(p) = &self.patch else {
+            return false;
+        };
+        let (Bounds::Analytic { chord: old, .. }, Bounds::Analytic { chord, .. }) =
+            (self.bounds, &mut next)
+        else {
+            return false;
+        };
+        let limit = *chord * (1. + SLACK);
+        *chord = old;
+        self.bounds == next && p.limits.accepts(limit)
+    }
+
     pub(crate) fn len(&self) -> usize {
-        self.points.len()
+        self.patch
+            .as_ref()
+            .map_or_else(|| self.points.len(), |p| p.sites.len())
     }
 
     // Only the lattice, excluding all preceding boundary points. The
@@ -205,7 +251,7 @@ impl Checks {
 
 pub(crate) struct Samples<'a> {
     surface: &'a Surface,
-    old: Option<std::sync::Arc<Checks>>,
+    old: Option<Arc<Checks>>,
     index: usize,
 }
 
@@ -257,5 +303,261 @@ impl Matches<'_> {
             sag: e.sag,
             leans: e.leans,
         })
+    }
+}
+
+// A chart may contain a fixed wire and a moving one. A point on
+// either can keep its parameters while its mesh position changes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Site {
+    uv: [u64; 2],
+    xyz: [u64; 3],
+    edge: bool,
+    pole: bool,
+    constrained: bool,
+}
+
+type Map<K, V> = HashMap<K, V, BuildHasherDefault<crate::shape::SideHasher>>;
+
+#[derive(Debug, Default)]
+struct Patch {
+    sites: Vec<Site>,
+    segments: Vec<[u32; 2]>,
+    tests: Map<(u32, u32, u32), Option<Held>>,
+    size: f64,
+    limits: Limits,
+}
+
+pub(super) struct Pass {
+    old: Option<Arc<Checks>>,
+    index: Map<(u32, u32, u32, u32), u32>,
+    earlier: Vec<u32>,
+    next: Checks,
+    same_wire: bool,
+    limit: usize,
+}
+
+impl Site {
+    fn key(self) -> (u32, u32, u32, u32) {
+        let [a, b] = self.uv;
+        (a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32)
+    }
+}
+
+impl Pass {
+    // A cached result includes the effect of the boundary, except
+    // for explicit cut requests. Only use this for sampled analytic
+    // displays, where the edge sampler owns all boundary cuts.
+    pub(super) fn take(s: &Points, initial: &mut Option<Arc<Checks>>, size: f64) -> Option<Self> {
+        initial.as_ref()?.patch.as_ref()?;
+        let mut next = Arc::try_unwrap(initial.take()?).ok()?;
+        let old = s
+            .interior
+            .previous
+            .as_ref()
+            .filter(|v| v.surface == next.surface && v.covers(next.bounds))
+            .cloned();
+        let limit = s.interior.allowance.min(8192);
+        let patch = next.patch.as_mut()?;
+        patch.segments.clone_from(&s.segments);
+        patch.size = size;
+        patch.tests.reserve((3 * s.uv.len()).min(limit * 3));
+        let mut index = Map::default();
+        let mut same_wire = false;
+        if let Some(p) = old.as_ref().and_then(|v| v.patch.as_ref()) {
+            // Some original comparisons may not run this time. Keep
+            // their interval so a sequence of small edits cannot drift.
+            patch.limits = p.limits;
+            index.reserve(p.sites.len());
+            for (i, site) in (0u32..).zip(&p.sites) {
+                index.insert(site.key(), i);
+            }
+            same_wire = p.segments == s.segments;
+        }
+        Some(Self {
+            old,
+            index,
+            earlier: Vec::new(),
+            next,
+            same_wire,
+            limit,
+        })
+    }
+    pub(super) fn started(&self) -> bool {
+        self.next
+            .patch
+            .as_ref()
+            .is_some_and(|p| !p.sites.is_empty())
+    }
+    pub(super) fn extend(&mut self, s: &Points) -> Option<()> {
+        let p = self.next.patch.as_mut()?;
+        let start = p.sites.len();
+        let end = s.uv.len().min(self.limit);
+        if start >= end {
+            return Some(());
+        }
+        for i in start..end {
+            let uv = s.uv.get(i)?;
+            let at = s.at.get(i)?;
+            p.sites.push(Site {
+                uv: [uv.x.to_bits(), uv.y.to_bits()],
+                xyz: [at.x.to_bits(), at.y.to_bits(), at.z.to_bits()],
+                edge: s.mesh.get(i)?.is_some(),
+                pole: *s.pole.get(i)?,
+                constrained: false,
+            });
+        }
+        if start == 0 {
+            for &v in s.segments.iter().flatten() {
+                if let Some(site) = p.sites.get_mut(v as usize) {
+                    site.constrained = true;
+                }
+            }
+        }
+        if let Some(prev) = self.old.as_ref().and_then(|v| v.patch.as_ref()) {
+            self.earlier.reserve(end - start);
+            // An index change is safe away from all constrained sides.
+            // On a side also require its place in the same segment list.
+            // A pole reads the scale of the whole chart in along_ruling.
+            for (i, site) in p.sites.iter().enumerate().skip(start) {
+                let found = (if prev.sites.get(i) == Some(site) {
+                    Some(i as u32)
+                } else {
+                    self.index.get(&site.key()).copied()
+                })
+                .filter(|&j| {
+                    (!site.constrained || (self.same_wire && i == j as usize))
+                        && (!site.pole || p.size == prev.size)
+                        && prev.sites.get(j as usize) == Some(site)
+                });
+                self.earlier.push(found.unwrap_or(u32::MAX));
+            }
+        }
+        Some(())
+    }
+    pub(super) fn get(&mut self, t: [u32; 3]) -> Option<Read> {
+        let prev = self.old.as_ref()?.patch.as_ref()?;
+        let [a, b, c] = t;
+        let id = |v: u32| self.earlier.get(v as usize).copied();
+        let test = prev.tests.get(&(id(a)?, id(b)?, id(c)?))?;
+        if test.is_some() {
+            self.next.hits += 1;
+        }
+        Some(test.map_or(Read::Fails, Read::Holds))
+    }
+    pub(super) fn keep(&mut self, t: [u32; 3], read: &Read) {
+        let Some(p) = self.next.patch.as_mut() else {
+            return;
+        };
+        let [a, b, c] = t;
+        if p.tests.len() < 3 * p.sites.len() && (a.max(b).max(c) as usize) < p.sites.len() {
+            let h = match read {
+                Read::Holds(h) => Some(*h),
+                Read::Fails => None,
+                Read::Cut(_) => return,
+            };
+            p.tests.insert((a, b, c), h);
+        }
+    }
+    pub(super) fn finish(self, s: &mut Points) {
+        s.interior.checks = Some(Arc::new(self.next));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use scx_num::{
+        frame::{Frame, Sense},
+        units::Length,
+    };
+
+    fn begin(s: &mut Points, chord: f64, size: f64) -> Pass {
+        let surface = Surface::from(
+            scx_surface::Sphere::new(Frame::WORLD, Length::from_mm(1.), Sense::Forward).unwrap(),
+        );
+        Checks::prepare(
+            s,
+            &surface,
+            3,
+            Bounds::Analytic {
+                zone: 1e-7,
+                chord,
+                edge: None,
+                angle: None,
+                floor: 0.,
+                folds: false,
+            },
+        );
+        let mut initial = s.interior.checks.take();
+        let mut pass = Pass::take(s, &mut initial, size).unwrap();
+        pass.extend(s).unwrap();
+        pass
+    }
+
+    #[test]
+    fn refined_triangles_need_the_same_sites_wire_and_decisions() {
+        let mut s = Points::default();
+        s.interior.allowance = 1024;
+        for i in 0..200u32 {
+            let u = f64::from(i) / 256.;
+            s.push(
+                Point2::new(u, 0.),
+                Point3::new(u, 0., 0.),
+                (i < 3).then_some(i),
+                i == 0,
+            );
+        }
+        s.segments.extend([[0, 1], [1, 2], [2, 0]]);
+        let mut first = begin(&mut s, 0.01, 2.);
+        let ok = Read::Holds(Held {
+            sag: 0.005,
+            leans: false,
+        });
+        first.keep([0, 1, 2], &ok);
+        first.keep([1, 2, 3], &ok);
+        first.keep([2, 4, 5], &Read::Fails);
+        first.keep([3, 5, 4], &Read::Cut(Vec::new()));
+        s.push(Point2::new(0.2, 0.5), Point3::new(1., 2., 3.), None, false);
+        first.extend(&s).unwrap();
+        first.keep([3, 4, 200], &ok);
+        first.finish(&mut s);
+        let mut prior = s.interior.checks.take().unwrap();
+        Arc::get_mut(&mut prior).unwrap().include(Limits {
+            passed: 0.008,
+            failed: 0.012,
+        });
+        s.interior.previous = Some(prior);
+        let mut next = begin(&mut s, 0.011, 2.);
+        assert!(matches!(next.get([0, 1, 2]), Some(Read::Holds(_))));
+        assert!(matches!(next.get([2, 4, 5]), Some(Read::Fails)));
+        assert!(next.get([3, 5, 4]).is_none());
+        assert!(next.get([4, 200, 3]).is_none());
+        assert!(next.get([3, 4, 200]).is_some());
+        next.keep([3, 4, 200], &ok);
+        next.finish(&mut s);
+        let intermediate = s.interior.checks.take();
+        let mut smaller = begin(&mut s, 0.01, 1.);
+        assert!(smaller.get([0, 1, 2]).is_none());
+        assert!(smaller.get([1, 2, 3]).is_some());
+        s.at.get_mut(1).unwrap().y = 1e-12;
+        assert!(begin(&mut s, 0.01, 2.).get([1, 2, 3]).is_none());
+        s.at.get_mut(1).unwrap().y = 0.;
+        s.segments.pop();
+        let mut wire = begin(&mut s, 0.01, 2.);
+        assert!(wire.get([1, 2, 3]).is_none());
+        assert!(wire.get([3, 4, 200]).is_some());
+        s.uv.swap(199, 200);
+        s.at.swap(199, 200);
+        let mut shifted = begin(&mut s, 0.01, 2.);
+        assert!(shifted.get([3, 4, 200]).is_none());
+        assert!(shifted.get([3, 4, 199]).is_some());
+        // The intermediate pass reused the old reading, so its original
+        // thresholds must survive even without a new comparison.
+        s.interior.previous = intermediate;
+        assert!(begin(&mut s, 0.009, 2.).get([3, 4, 199]).is_some());
+        assert!(begin(&mut s, 0.007, 2.).get([3, 4, 199]).is_none());
+        assert!(begin(&mut s, 0.013, 2.).get([3, 4, 199]).is_none());
     }
 }

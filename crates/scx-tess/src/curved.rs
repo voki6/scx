@@ -2178,14 +2178,25 @@ pub(crate) fn curved_face(
     // Whether a triangle facing away was held by its sag ([`sampled_bound`], the Sample arm of
     // the display fold's decision site), in any reading of the face.
     let folded = OnceLock::new();
+    // Structured grids already keep chord thresholds across calls:
+    // they need every reading, including intermediate failed sag tests.
+    if sampled
+        && !rules.shaped
+        && !rules.ask.is_set()
+        && s.spacing.is_none()
+        && s.creases.is_empty()
+    {
+        Checks::prepare(s, surface, first, TriangleBounds::analytic(rules));
+    }
     // Refinement shares a read-only callback. Record only extrema, with
     // no locks or allocations in the per-triangle path. Sag is nonnegative.
     let passed = AtomicU64::new(0);
     let failed = AtomicU64::new(f64::INFINITY.to_bits());
     let track = s.spacing.is_some() && pole_read.get().is_none();
+    let record = track || s.interior.checks.is_some();
     let holds = |sag: f64| {
         let held = sag <= rules.chord * (1.0 + SLACK);
-        if track && sag > 0. {
+        if record && sag > 0. {
             if held && sag.to_bits() > passed.load(Ordering::Relaxed) {
                 passed.fetch_max(sag.to_bits(), Ordering::Relaxed);
             } else if !held && sag.to_bits() < failed.load(Ordering::Relaxed) {
@@ -2231,16 +2242,6 @@ pub(crate) fn curved_face(
     let side = |c: &Corners, i: usize, j: usize| {
         !sampled && (rules.side_fails(surface, c, i, j) || side_folds(surface, c, i, j))
     };
-    // Structured grids already keep chord thresholds across calls:
-    // they need every reading, including intermediate failed sag tests.
-    if sampled
-        && !rules.shaped
-        && !rules.ask.is_set()
-        && s.spacing.is_none()
-        && s.creases.is_empty()
-    {
-        Checks::prepare(s, surface, first, TriangleBounds::analytic(rules));
-    }
     refine(
         mesh,
         face,
@@ -2260,6 +2261,13 @@ pub(crate) fn curved_face(
     if let Some(o) = s.over.as_mut() {
         o.basis = rules.cap_basis.as_deref().copied();
     }
+    let tests = crate::sampled::Limits {
+        passed: f64::from_bits(passed.into_inner()),
+        failed: f64::from_bits(failed.into_inner()),
+    };
+    if let Some(checks) = s.interior.checks.as_mut().and_then(std::sync::Arc::get_mut) {
+        checks.include(tests);
+    }
     if pole_read.get().is_none()
         && let Some(spacing) = s.spacing
     {
@@ -2269,10 +2277,7 @@ pub(crate) fn curved_face(
             rho: rho_max,
             chart: scale,
             spacing,
-            tests: crate::sampled::Limits {
-                passed: f64::from_bits(passed.into_inner()),
-                failed: f64::from_bits(failed.into_inner()),
-            },
+            tests,
         });
     }
     // An accepted fold also sets a face-wide mark. Never replay it
@@ -2942,6 +2947,7 @@ pub(crate) fn refine(
     // ended the rounds.
     let seeds = s.uv.len();
     let mut initial = s.interior.checks.take();
+    let mut pass = history::Pass::take(s, &mut initial, size);
     let mut failing: Vec<[u32; 3]> = Vec::new();
     let mut capped;
     'mesh: loop {
@@ -2989,6 +2995,19 @@ pub(crate) fn refine(
                     .map_err(failed)?
             };
             let strip = l.cdt.is_none();
+            // A restarted walk can shift points or edit constrained sides.
+            // Keep the first walk only while each round appends points.
+            if held == 0
+                && pass.as_ref().is_some_and(history::Pass::started)
+                && let Some(v) = pass.take()
+            {
+                v.finish(s);
+            }
+            if let Some(v) = pass.as_mut()
+                && v.extend(s).is_none()
+            {
+                pass = None;
+            }
             let mut added = Vec::new();
             worst = 0.0;
             leaning.clear();
@@ -3026,7 +3045,9 @@ pub(crate) fn refine(
                         continue;
                     }
                 }
-                let decision = if let (Some(old), Some(w)) = (&earlier, writer.as_mut())
+                let decision = if let Some(h) = pass.as_mut().and_then(|v| v.get(*t)) {
+                    h
+                } else if let (Some(old), Some(w)) = (&earlier, writer.as_mut())
                     && let Some(h) = old.lookup(w, *t)
                 {
                     w.hits += 1;
@@ -3034,6 +3055,9 @@ pub(crate) fn refine(
                 } else {
                     reader.read(s, *t, &mut l.boundary).ok_or_else(lost)?
                 };
+                if let Some(v) = pass.as_mut() {
+                    v.keep(*t, &decision);
+                }
                 match decision {
                     Read::Holds(h) => {
                         l.fresh.push((*t, h));
@@ -3138,6 +3162,9 @@ pub(crate) fn refine(
                 added.clear();
             }
             if !halve.is_empty() {
+                if let Some(v) = pass.take() {
+                    v.finish(s);
+                }
                 halve.sort_unstable();
                 halve.dedup();
                 let first = s.uv.len();
@@ -3390,6 +3417,9 @@ pub(crate) fn refine(
         }
     }
 
+    if let Some(v) = pass.take() {
+        v.finish(s);
+    }
     if let Some(min) = s.shape {
         unshaped(s, &tris, min, zone).ok_or_else(lost)?;
     }
