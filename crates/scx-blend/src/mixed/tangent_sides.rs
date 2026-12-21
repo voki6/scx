@@ -219,6 +219,7 @@ fn project_rows(patch: &NurbsSurface<3>, on: &On) -> Option<NurbsSurface<3>> {
             }
             let mut p = at(i, j)?;
             let mut planes: Vec<(Vec3, f64)> = Vec::with_capacity(2);
+            let single = sides.len() == 1;
             for (side, ai, aj) in sides {
                 let s = if side < 2 {
                     greville(ku, pu, i)?
@@ -228,7 +229,28 @@ fn project_rows(patch: &NurbsSurface<3>, on: &On) -> Option<NurbsSurface<3>> {
                 let Some(n) = support_normal(on, side, s) else {
                     continue;
                 };
-                planes.push((n, n.dot(p - at(ai, aj)?)));
+                let edge = at(ai, aj)?;
+                // At a collapsed end the first row can run back over
+                // the rib. Projection alone keeps that reversed tangent.
+                // Compare the inward components in the support plane,
+                // ignoring shear along the rib. Use the second row's
+                // secant at the first row's Greville distance only when
+                // the two rows disagree. Keep joint constraints intact.
+                if single && on.get(1)?.is_none() && side >= 2 {
+                    let along = at(ai, j + 1)? - at(ai, j - 1)?;
+                    let across = along.cross(n);
+                    let next = 2 * i - ai;
+                    let secant = at(next, j)? - edge;
+                    if (p - edge).dot(across) * secant.dot(across) < 0. {
+                        let start = greville(ku, pu, ai)?;
+                        let first = greville(ku, pu, i)? - start;
+                        let second = greville(ku, pu, next)? - start;
+                        if first.abs() < second.abs() {
+                            p = edge + secant * (first / second);
+                        }
+                    }
+                }
+                planes.push((n, n.dot(p - edge)));
             }
             match planes[..] {
                 [] => continue,

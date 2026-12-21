@@ -1027,3 +1027,82 @@ fn a_mixed_corner_meets_the_wall_only_at_its_boundary() {
         }
     }
 }
+
+/// The two rounds meet at a collapsed corner. A small unsigned
+/// tangent angle can hide a reversal near the end of their common rib.
+#[test]
+fn the_transverse_tangent_keeps_its_side_up_to_a_collapsed_end() {
+    use scx_blend::{BlendOptions, TurnChoice, blend_with};
+    use scx_brep::UseGeom;
+    use scx_nurbs::Approach;
+    let doc = Document::default();
+    let stock = scx_record::read_text(
+        include_str!("data/turned_rib.txt"),
+        &doc,
+        scx_record::Limits::default(),
+    )
+    .unwrap();
+    let options = BlendOptions {
+        turn: TurnChoice::Mitre,
+        ..Default::default()
+    };
+    for radius in [0.3, 0.35, 0.4] {
+        let ask = BlendAsk {
+            edges: vec![EdgeId::from_raw(18), EdgeId::from_raw(22)],
+            size: Size::Radius(mm(radius)),
+            section: Section::Circle,
+        };
+        let b = with_cx(|cx| blend_with(&stock, &[ask], &options, cx))
+            .unwrap()
+            .done
+            .body;
+        let mut ribs = 0;
+        for face in b
+            .faces()
+            .filter(|f| matches!(f.surface(), Surface::Procedural(_)))
+        {
+            for u in face.uses() {
+                let edge = u.edge();
+                let Some(other) = edge
+                    .fins()
+                    .filter_map(|fin| b.face(fin.face))
+                    .find(|f| matches!(f.surface(), Surface::Nurbs(_)))
+                else {
+                    continue;
+                };
+                let v = other.uses().find(|r| r.edge().id() == edge.id()).unwrap();
+                let UseGeom::Pcurve {
+                    curve: pc,
+                    interval,
+                } = u.geom()
+                else {
+                    panic!()
+                };
+                let UseGeom::Pcurve { curve: qc, .. } = v.geom() else {
+                    panic!()
+                };
+                let mut sense = None;
+                let mut gap = 0f64;
+                for k in 1..256 {
+                    let t = interval.min() + interval.length() * f64::from(k) / 256.;
+                    let x = pc.point(t);
+                    let y = qc.point(t);
+                    let a = face.surface();
+                    let b = other.surface();
+                    let normal =
+                        |s: &Surface, at| s.normal(at, [Approach::Above; 2]).unwrap().as_vec();
+                    let dot = normal(a, x).dot(normal(b, y));
+                    assert_eq!(
+                        *sense.get_or_insert(dot > 0.),
+                        dot > 0.,
+                        "radius {radius}, t {t}"
+                    );
+                    gap = gap.max(a.point(x).distance(b.point(y)));
+                }
+                assert!(gap < doc.resolution().zone().mm() / 16.);
+                ribs += 1;
+            }
+        }
+        assert_eq!(ribs, 1);
+    }
+}

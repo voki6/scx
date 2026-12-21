@@ -1803,12 +1803,22 @@ fn rib(
         }
         Closed::Solved(_) => Err(bad),
         _ => {
+            // The curve and its image on the round are fitted separately.
+            // On a procedural blend their mismatch also consumes the
+            // allowance for following the trimmed surface back to the rib.
+            // Leave room for both fits and the transverse speed ratio.
+            let fit_tol = if matches!(&r.surface, Surface::Procedural(p) if p.exact_shared_net().is_some())
+            {
+                res.approx().mm().min(res.zone().mm() / 32.)
+            } else {
+                res.approx().mm()
+            };
             let march = crate::rib_march::between(
                 &r.surface,
                 ps,
                 [None, None],
                 [(ends[0], [uv_b[0], uv_p[0]]), (ends[1], [uv_b[1], uv_p[1]])],
-                res.approx().mm(),
+                fit_tol,
                 reach,
                 None,
                 budget,
@@ -1821,8 +1831,7 @@ fn rib(
                 Err(Miss::Declined) => return Err(bad),
             };
             let [on_round, _] = m.on;
-            let (curve, on_round, fit) =
-                coarse(&m.curve, &on_round, m.over, &r.surface, res.approx().mm());
+            let (curve, on_round, fit) = coarse(&m.curve, &on_round, m.over, &r.surface, fit_tol);
             let acc = Accuracy::new(Length::from_mm((m.gap + fit).max(f64::EPSILON))).ok_or(bad)?;
             Ok(Made {
                 curve,
