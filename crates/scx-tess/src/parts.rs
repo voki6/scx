@@ -80,6 +80,7 @@ impl At {
 /// its edges are cut (`splits`, `stations`), and the face's own notes the closure reads.
 #[derive(Clone, Debug)]
 struct Notes {
+    checks: Option<std::sync::Arc<crate::curved::Checks>>,
     interior: Option<std::sync::Arc<crate::cdt::InsertionCache>>,
     flat_areas: Option<crate::face::FlatAreas>,
     structured: Option<Box<crate::curved::Structured>>,
@@ -100,6 +101,7 @@ struct Notes {
 impl Notes {
     fn of(at: At, points: &Points, made: Result<(), TessError>) -> Option<Self> {
         Some(Self {
+            checks: points.interior.checks.clone(),
             interior: points.interior.made.clone(),
             flat_areas: points.flat_areas,
             structured: points.structured.map(Box::new),

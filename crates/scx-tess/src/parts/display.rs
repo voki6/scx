@@ -24,6 +24,7 @@ pub struct DisplayCache {
     other: Option<(Arc<Snapshot>, SampleGrids)>,
     reused: usize,
     replayed: usize,
+    triangle_checks: usize,
     available: usize,
     reused_edges: usize,
     reused_edge_points: usize,
@@ -226,17 +227,29 @@ impl DisplayCache {
         self.replayed
     }
 
+    /// Interior triangles whose surface bounds were reused while
+    /// remeshing curved faces, excluding whole faces counted above.
+    #[must_use]
+    pub const fn reused_triangle_checks(&self) -> usize {
+        self.triangle_checks
+    }
+
     pub(crate) fn prepare_interior(&self, face: scx_brep::FaceId, points: &mut Points) {
         points.interior.allowance = self.available;
-        points.interior.prior = self
+        let prior = self
             .last
             .as_ref()
             .and_then(|s| s.parts.get(face.index()))
-            .and_then(Option::as_ref)
-            .and_then(|p| p.notes.interior.clone());
+            .and_then(Option::as_ref);
+        points.interior.prior = prior.and_then(|p| p.notes.interior.clone());
+        points.interior.previous = prior.and_then(|p| p.notes.checks.clone());
     }
 
     pub(crate) fn charge_interior(&mut self, points: &Points) {
+        if let Some(data) = &points.interior.checks {
+            self.available = self.available.saturating_sub(data.len());
+            self.triangle_checks += data.hits;
+        }
         if let Some(data) = &points.interior.made {
             self.available = self.available.saturating_sub(data.len());
             self.replayed += data.reused();
@@ -254,6 +267,7 @@ impl DisplayCache {
     ) {
         self.reused = 0;
         self.replayed = 0;
+        self.triangle_checks = 0;
         // Bound the additional history independently of the face count.
         self.available = if spec.min_angle().is_none() && spec.size_field().is_none() {
             65536
@@ -381,6 +395,9 @@ impl DisplayCache {
                     }
                 }) {
                     continue;
+                }
+                if let Some(data) = &part.notes.checks {
+                    self.available = self.available.saturating_sub(data.len());
                 }
                 if let Some(data) = &part.notes.interior {
                     self.available = self.available.saturating_sub(data.len());
@@ -567,6 +584,56 @@ mod tests {
                     assert_eq!(cache.reused_faces(), body.faces().len());
                     assert!(cache.reused_edges() > 0);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn moving_a_trim_only_rechecks_changed_lattice_triangles() {
+        use scx_testkit::bodies::made::cut_sphere;
+        let doc = Document::default();
+        let mm = Length::from_mm;
+        let cut = |radius, offset| {
+            cut_sphere(&Frame::WORLD, mm(radius), mm(offset), &doc)
+                .unwrap()
+                .body
+        };
+        let a = cut(10., 6.);
+        let b = cut(10., 5.9);
+        let other = cut(10.2, 5.9);
+        let spec = TessSpec::new(mm(0.01), doc.resolution()).unwrap();
+        let coarse = TessSpec::new(mm(0.025), doc.resolution()).unwrap();
+        let angle = spec.clone().with_angle(0.3).unwrap();
+        let stop = Stop::new();
+        let mut cache = DisplayCache::default();
+        for (body, ask, reuse) in [
+            (&a, &spec, false),
+            (&b, &spec, true),
+            (&a, &spec, true),
+            (&a, &spec, false),
+            (&b, &angle, false),
+            (&a, &coarse, false),
+            (&other, &coarse, false),
+        ] {
+            let mut fresh = Budget::unlimited();
+            let expected = display_mesh(body, ask, &mut fresh, &stop).unwrap();
+            let mut limited = Budget::new(fresh.used() - 1);
+            let mut cold = Budget::new(fresh.used() - 1);
+            assert_eq!(
+                display_mesh_cached(body, ask, &mut cache.clone(), &mut limited, &stop)
+                    .unwrap_err(),
+                display_mesh(body, ask, &mut cold, &stop).unwrap_err()
+            );
+            assert_eq!(limited.used(), cold.used());
+            let mut budget = Budget::new(fresh.used());
+            let got = display_mesh_cached(body, ask, &mut cache, &mut budget, &stop).unwrap();
+            assert_eq!(got, expected);
+            assert_eq!(budget.used(), fresh.used());
+            if reuse {
+                assert!(cache.reused_triangle_checks() > 100);
+                assert!(cache.reused_triangle_checks() < got.0.triangles().len());
+            } else {
+                assert_eq!(cache.reused_triangle_checks(), 0);
             }
         }
     }
