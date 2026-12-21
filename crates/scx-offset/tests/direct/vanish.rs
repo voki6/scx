@@ -952,3 +952,118 @@ fn a_wall_outside_the_strip_does_not_block_the_new_ridges() {
         }
     }
 }
+
+fn prism_with_rim(sides: usize, cx: &mut Cx<'_>) -> Brep {
+    let mut points = vec![];
+    for z in [-10., 10.] {
+        for k in 0..sides {
+            let f = f64::from(u32::try_from(k).unwrap()) / f64::from(u32::try_from(sides).unwrap());
+            let t = f * std::f64::consts::TAU;
+            let r = if sides == 16 && k % 2 != 0 { 20. } else { 24. };
+            points.push(Point3::new(
+                r * scx_num::fmath::cos(t),
+                r * scx_num::fmath::sin(t),
+                z,
+            ));
+        }
+    }
+    let mut rings: Vec<Vec<_>> = vec![(0..sides).rev().collect(), (sides..2 * sides).collect()];
+    for i in 0..sides {
+        let j = (i + 1) % sides;
+        rings.push(vec![i, j, j + sides, i + sides]);
+    }
+
+    scx_make::polyhedron(&points, &rings, cx).unwrap().body
+}
+
+#[test]
+fn closing_the_last_spans_consumes_only_the_contracting_triangles() {
+    let d = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&d);
+    // The shallow turns of a regular prism leave triangular stops.
+    // On the star, both ends of a retained edge can advance.
+    for (sides, count, width) in [
+        // The top triangle stays as a rail for the whole loop.
+        (3usize, 3, 0.8),
+        (50, 1, 0.25),
+        (50, 2, 0.25),
+        (50, 49, 0.25),
+        (16, 15, 0.8),
+        // The first and last chosen edges meet across the seam,
+        // with isolated bevels in between.
+        (25, 13, 0.25),
+    ] {
+        let blank = prism_with_rim(sides, cx);
+        let want = valid(&blank, cx);
+        let edges = blank
+            .face(top(&blank))
+            .unwrap()
+            .uses()
+            .step_by(if sides == 25 { 2 } else { 1 })
+            .take(count)
+            .map(|u| u.edge().id())
+            .collect();
+        let ask = BlendAsk {
+            edges,
+            size: Size::Chamfer(scx_blend::Chamfer::Equal(mm(width))),
+            section: Section::Chord,
+        };
+        let cut = scx_blend::blend(&blank, &[ask], cx)
+            .unwrap()
+            .done
+            .body
+            .compact()
+            .0;
+        let mut ids: Vec<_> = cut.faces().filter(sloped).map(scx_brep::Face::id).collect();
+        assert_eq!(ids.len(), count);
+        if sides == 50 {
+            assert!(cut.faces().any(|f| f.uses().count() == 3));
+        }
+        let by = |factor| Motion::Offset(mm(factor * width / 2f64.sqrt()));
+        for _ in 0..2 {
+            ids.reverse();
+            let plan = direct::prepare(&cut, &ids, cx).unwrap();
+            for factor in [-0.5, 0.75] {
+                let part = plan.apply(by(factor), cx).unwrap();
+                assert!(valid(&part.body, cx) < want - 1e-6);
+                assert!(part.body.faces().any(|f| sloped(&f)));
+            }
+            if count == 2 {
+                // Both supports reach the ridge, but not together.
+                // Treating the intervening triangle as a single event
+                // would erase it while its third corner still moves.
+                let with: Vec<_> = ids
+                    .iter()
+                    .zip([1., 1.5])
+                    .map(|(&id, scale)| {
+                        let shift = Affine::translation(Vec3::Z * (scale * width));
+                        (
+                            id,
+                            cut.face(id)
+                                .unwrap()
+                                .surface()
+                                .transformed(&shift)
+                                .unwrap()
+                                .0,
+                        )
+                    })
+                    .collect();
+                assert!(matches!(
+                    direct::replace_faces(&cut, &with, cx),
+                    Err(scx_offset::OffsetError::Local(
+                        scx_local::LocalError::Refused(scx_local::LocalRefusal::Replace(
+                            scx_local::ReplaceRefusal::GapDoesNotClose { .. }
+                        ))
+                    ))
+                ));
+            }
+            for factor in [1., 1.5] {
+                let out = plan.apply(by(factor), cx).unwrap();
+                assert!((valid(&out.body, cx) - want).abs() < 1e-5);
+                assert_eq!(out.body.faces().len(), blank.faces().len());
+                no_tool(&out.changes);
+            }
+        }
+    }
+}

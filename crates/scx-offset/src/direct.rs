@@ -229,7 +229,7 @@ fn bare(
     let closes = vanish::all(body, faces, request, cx, &mut budget)?;
     let scan = budget.used();
     let mut made = cx.metered(&mut budget, |cx| {
-        construct(body, faces, request, closes, cx)
+        construct(body, faces, request, closes.as_deref(), cx)
     })?;
     made.report = made.report.plus_work(scan);
     Ok(made)
@@ -239,16 +239,16 @@ fn construct(
     body: &Brep,
     faces: &[FaceId],
     request: Request<'_>,
-    closes: bool,
+    closes: Option<&[FaceId]>,
     cx: &mut Cx<'_>,
 ) -> Result<Done<Moved>, OffsetError> {
-    if closes {
+    if let Some(closed) = closes {
         let mut budget = cx.budget();
         let mut made = stage(
             cx,
             &mut budget,
             |cx| {
-                scx_local::delete_faces(body, faces, cx).map_err(|error| match error {
+                scx_local::delete_faces(body, closed, cx).map_err(|error| match error {
                     scx_local::LocalError::Stopped => OffsetError::Stopped,
                     scx_local::LocalError::Defect(scx_local::LocalDefect::Curve(
                         scx_curve::CurveError::Exhausted(_),
