@@ -72,6 +72,7 @@ impl Bounds {
 // Allow the initial lattice to use the whole site budget too. If a
 // chart grows past it, only the retained prefix can supply a hit.
 const PATCH_SITES: usize = 8192;
+pub(super) const MIN_SITES: usize = 193;
 
 impl Checks {
     pub(crate) fn prepare(s: &mut Points, surface: &Surface, first: usize, bounds: Bounds) {
@@ -79,7 +80,7 @@ impl Checks {
         // On larger charts use the compact initial row index below.
         if s.shape.is_none()
             && matches!(bounds, Bounds::Analytic { .. })
-            && (193..=s.interior.allowance.min(PATCH_SITES)).contains(&s.uv.len())
+            && (MIN_SITES..=s.interior.allowance.min(PATCH_SITES)).contains(&s.uv.len())
             && s.segments.len() <= 2 * s.uv.len()
         {
             s.interior.checks = Some(Arc::new(Self {
@@ -91,7 +92,10 @@ impl Checks {
                 normals: Vec::new(),
                 buckets: Vec::new(),
                 hits: 0,
-                patch: Some(Box::default()),
+                patch: Some(Box::new(Patch {
+                    division: s.interior.division.take(),
+                    ..Patch::default()
+                })),
             }));
         } else if s.shape.is_none()
             && let Some(points) = s.uv.get(first..)
@@ -110,6 +114,14 @@ impl Checks {
                 patch: None,
             }));
         }
+    }
+
+    pub(super) fn division(&self, surface: &Surface) -> Option<&Arc<super::Division>> {
+        self.patch
+            .as_ref()?
+            .division
+            .as_ref()
+            .filter(|_| &self.surface == surface)
     }
 
     pub(super) fn has_patch(&self) -> bool {
@@ -381,6 +393,7 @@ struct Reading {
 
 #[derive(Debug, Default)]
 struct Patch {
+    division: Option<Arc<super::Division>>,
     sites: Vec<Site>,
     rows: usize,
     segments: Vec<[u32; 2]>,

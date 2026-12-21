@@ -1475,6 +1475,7 @@ fn display_scale(
 /// Bounded insertion or triangle history for large display charts.
 #[derive(Default)]
 pub(crate) struct Interior {
+    division: Option<std::sync::Arc<Division>>,
     pub(crate) samples: usize,
     indices: Vec<u16>,
     pub(crate) previous: Option<std::sync::Arc<Checks>>,
@@ -2186,6 +2187,7 @@ pub(crate) fn curved_face(
     let chart = scale(rules, lo, hi).ok_or_else(lost)?;
 
     let first = s.uv.len();
+    s.interior.division = None;
     lattice(rules, surface, lo, hi, chart, s);
     // A structured cylinder already has its rows. Scale its chart by the
     // longest accepted interval, not the body's continuously moving cap.
@@ -5034,6 +5036,17 @@ fn structured(
     Some(out)
 }
 
+// The division lines depend on the surface and its exact parameter
+// box. A trim can change inside the box without changing those lines.
+// The boundary crossings and clearances are still checked on every row.
+#[derive(Debug)]
+struct Division {
+    bounds: [u64; 4],
+    spacing: crate::sampled::Spacing,
+    u: Box<[f64]>,
+    v: Box<[f64]>,
+}
+
 /// A display mesh's inner points of a face over the box `[lo, hi]`: the crossings of the
 /// pin's division lines in `u` and `v` ([`crate::sampled::Reads::divide`], thinned past the
 /// pin's grid cap as [`structured`]'s), each kept where it is clear of the boundary by
@@ -5047,12 +5060,49 @@ fn division_grid(rules: &Rules, surface: &Surface, lo: Point2, hi: Point2, s: &m
         angle: rules.angle,
         floor: rules.floor,
     };
-    let mut us = crate::sampled::Reads::new(surface, ParamAxis::U, (lo.y, hi.y))
-        .divide((lo.x, hi.x), &limits);
-    let mut vs = crate::sampled::Reads::new(surface, ParamAxis::V, (lo.x, hi.x))
-        .divide((lo.y, hi.y), &limits);
-    // perf: thinned only past the pin's grid cap (150 000 crossings), as the pin's division.
+    let bounds = [lo.x, lo.y, hi.x, hi.y].map(f64::to_bits);
+    if limits.angle.is_none()
+        && let Some(d) = s
+            .interior
+            .previous
+            .as_ref()
+            .and_then(|c| c.division(surface))
+            .filter(|d| {
+                d.bounds == bounds
+                    && d.spacing.accepts(limits.longest)
+                    && d.spacing.accepts_chord(limits.chord)
+            })
+            .cloned()
+    {
+        seed_division(surface, &d.u, &d.v, s);
+        if d.u.len() + d.v.len() <= s.uv.len() {
+            s.interior.division = Some(d);
+        }
+        return;
+    }
+    let mut x = crate::sampled::Reads::new(surface, ParamAxis::U, (lo.y, hi.y));
+    let mut us = x.divide((lo.x, hi.x), &limits);
+    let mut y = crate::sampled::Reads::new(surface, ParamAxis::V, (lo.x, hi.x));
+    let mut vs = y.divide((lo.y, hi.y), &limits);
     let _ = crate::sampled::thin(&mut us, &mut vs);
+    seed_division(surface, &us, &vs, s);
+    // Keep at most one line per site in the bounded chart history.
+    if limits.angle.is_none()
+        && (history::MIN_SITES..=s.interior.allowance).contains(&s.uv.len())
+        && us.len() + vs.len() <= s.uv.len()
+    {
+        let mut spacing = x.spacing;
+        spacing.combine(y.spacing);
+        s.interior.division = Some(std::sync::Arc::new(Division {
+            bounds,
+            spacing,
+            u: us.into_boxed_slice(),
+            v: vs.into_boxed_slice(),
+        }));
+    }
+}
+
+fn seed_division(surface: &Surface, us: &[f64], vs: &[f64], s: &mut Points) {
     // Each inner line with the narrower of its gaps to its neighbours.
     let inner = |xs: &[f64]| -> Vec<(f64, f64)> {
         xs.windows(3)
@@ -5062,7 +5112,7 @@ fn division_grid(rules: &Rules, surface: &Surface, lo: Point2, hi: Point2, s: &m
             })
             .collect()
     };
-    let (lu, lv) = (inner(&us), inner(&vs));
+    let (lu, lv) = (inner(us), inner(vs));
     if lu.is_empty() || lv.is_empty() {
         return;
     }
@@ -6829,6 +6879,75 @@ mod tests {
     /// division: no line across the tube (it sags far under the chord), so no inner point,
     /// where rows spaced by the tube's own radius laid 85 735. The proved lattice keeps its
     /// rows (it is held to its proved bound).
+    #[test]
+    fn division_rechecks_the_trim_box_surface_and_spacing() {
+        let ball = |r| {
+            Surface::from(
+                scx_surface::Sphere::new(Frame::WORLD, Length::from_mm(r), Sense::Forward).unwrap(),
+            )
+        };
+        let surface = ball(10.);
+        let ask = |chord| {
+            let spec =
+                TessSpec::new(Length::from_mm(chord), scx_num::units::Resolution::DEFAULT).unwrap();
+            Rules::of(&surface, &spec).unwrap().with_most(2.)
+        };
+        let lo = Point2::new(0.1, 0.2);
+        let hi = Point2::new(0.9, 0.8);
+        let build = |surface: &Surface,
+                     rules: &Rules,
+                     hi: Point2,
+                     notch: bool,
+                     old: Option<std::sync::Arc<Checks>>| {
+            let mut s = Points::default();
+            s.interior.allowance = 8192;
+            s.interior.previous = old;
+            let mut border = vec![lo, Point2::new(hi.x, lo.y), hi];
+            if notch {
+                border.extend([
+                    Point2::new(0.6, hi.y),
+                    Point2::new(0.6, 0.5),
+                    Point2::new(0.4, 0.5),
+                    Point2::new(0.4, hi.y),
+                ]);
+            }
+            border.push(Point2::new(lo.x, hi.y));
+            for (i, p) in (0u32..).zip(border) {
+                s.push(p, surface.point(p), Some(i), false);
+            }
+            let n = s.uv.len() as u32;
+            s.segments = (0..n).map(|i| [i, (i + 1) % n]).collect();
+            division_grid(rules, surface, lo, hi, &mut s);
+            Checks::prepare(&mut s, surface, n as usize, TriangleBounds::analytic(rules));
+            (s.uv, s.at, s.interior.checks.unwrap())
+        };
+        let rules = ask(0.025);
+        let (original, _, prior) = build(&surface, &rules, hi, false, None);
+        let first = prior.division(&surface).unwrap();
+        for (next, spec, upper, reuse) in [
+            (&surface, rules.clone(), hi, true),
+            (&surface, ask(0.01), hi, false),
+            (&surface, rules.clone(), Point2::new(0.91, hi.y), false),
+            (&ball(11.), rules.clone(), hi, false),
+        ] {
+            let (uv, at, kept) = build(next, &spec, upper, true, Some(prior.clone()));
+            let (plain, points, _) = build(next, &spec, upper, true, None);
+            assert_eq!(uv, plain);
+            assert_eq!(at, points);
+            assert_eq!(
+                std::sync::Arc::ptr_eq(first, kept.division(next).unwrap()),
+                reuse
+            );
+            if reuse {
+                assert!(uv.len() < original.len());
+            }
+        }
+        let mut angle = rules;
+        angle.angle = Some(0.4);
+        let (_, _, held) = build(&surface, &angle, hi, true, Some(prior.clone()));
+        assert!(held.division(&surface).is_none());
+    }
+
     #[test]
     fn a_thin_tubes_display_lattice_is_the_pins_division() {
         let frame = Frame::new(Point3::ORIGIN, Vec3::Z, Vec3::X).unwrap();
