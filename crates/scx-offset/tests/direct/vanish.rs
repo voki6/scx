@@ -781,3 +781,89 @@ fn a_sampled_heal_records_the_gate_on_every_route() {
         }
     }
 }
+
+#[test]
+fn adjacent_bevels_can_lose_their_shared_ends_together() {
+    let d = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&d);
+    let b = cube(cx);
+    for count in 2..=4 {
+        let edges = b
+            .face(top(&b))
+            .unwrap()
+            .uses()
+            .take(count)
+            .map(|u| u.edge().id())
+            .collect();
+        let ask = BlendAsk {
+            edges,
+            size: Size::Chamfer(scx_blend::Chamfer::Equal(mm(2.))),
+            section: Section::Chord,
+        };
+        let cut = scx_blend::blend(&b, &[ask], cx)
+            .unwrap()
+            .done
+            .body
+            .compact()
+            .0;
+        let mut ids: Vec<_> = cut.faces().filter(sloped).map(scx_brep::Face::id).collect();
+        assert_eq!(ids.len(), count);
+        let joints = if count == 4 { 4 } else { count - 1 };
+        for _ in 0..2 {
+            ids.reverse();
+            let plan = direct::prepare(&cut, &ids, cx).unwrap();
+            let at = 2f64.sqrt();
+            let movement = Motion::Offset(mm(at));
+            let mut short = PlainCx::with_budget((count + 3) as u64);
+            assert!(matches!(
+                plan.apply(movement, &mut short.cx(&d)),
+                Err(scx_offset::OffsetError::Exhausted)
+            ));
+            for factor in [-0.5, 0.5, 1., 1.001, 2.] {
+                let by = Motion::Offset(mm(factor * at));
+                let out = plan.apply(by, cx).unwrap();
+                // Add back the overlap of the two removed wedges at each mitre.
+                let side = 2. * (1. - factor).max(0.);
+                let want = 8000. - 10. * count as f64 * side * side
+                    + joints as f64 * side * side * side / 3.;
+                assert!((valid(&out.body, cx) - want).abs() < 1e-7);
+                assert_eq!(
+                    out.body.faces().len(),
+                    if factor >= 1. { 6 } else { 6 + count }
+                );
+                for &id in &ids {
+                    assert_eq!(out.changes.faces.kept(id).is_empty(), factor >= 1.);
+                }
+            }
+            let shift = Vec3::Z * 2.;
+            let mut with: Vec<_> = ids
+                .iter()
+                .map(|&id| {
+                    let s = cut.face(id).unwrap().surface();
+                    (id, s.transformed(&Affine::translation(shift)).unwrap().0)
+                })
+                .collect();
+            for out in [
+                direct::move_faces(&cut, &ids, Motion::Translate(shift), cx).unwrap(),
+                direct::replace_faces(&cut, &with, cx).unwrap(),
+            ] {
+                assert_eq!(out.body.faces().len(), 6);
+                assert!((valid(&out.body, cx) - 8000.).abs() < 1e-7);
+            }
+            // One neighbour has only travelled half as far.
+            let (id, support) = &mut with[0];
+            *support = cut
+                .face(*id)
+                .unwrap()
+                .surface()
+                .transformed(&Affine::translation(Vec3::Z))
+                .unwrap()
+                .0;
+            if let Ok(out) = direct::replace_faces(&cut, &with, cx) {
+                assert!(out.body.faces().any(|f| sloped(&f)));
+                assert!(valid(&out.body, cx) < 8000.);
+            }
+        }
+    }
+}
