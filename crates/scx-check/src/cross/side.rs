@@ -36,6 +36,24 @@
 //! [`first_span_basis`]), and the narrowest strip is kept; `q = p` is read as before, so no
 //! pair it decided changes.
 //!
+//! **Two meeting strips.** A tangent rim can end at another rim. In
+//! each non-end column `j` let `m_j > 0` bound the signed homogeneous
+//! heights from below starting at row two. Let `-d_j <= 0` bound the two
+//! near rows from below. Reserve half of each `m_j` for the end column.
+//! Outside the first strip, `F_2(u) / (1 - F_2(u)) > max_j 2 d_j / m_j`,
+//! so the unreserved half clears the near rows. If the two near entries
+//! of the end column are nonnegative and its far entries dip by at most
+//! `d_end`, the reserve clears that dip outside the second strip, where
+//! `F_1(v) / (1 - F_1(v)) > 2 d_end / min_j m_j`. Thus the numerator
+//! is strictly positive off the union. Both boundary checks must pass.
+//! Where the corner itself dips, [`joint_reach`] instead bounds the
+//! product of both tails.
+//!
+//! The rough-height filter therefore allows one common end column
+//! to fail in rows two and beyond. It only admits candidates for the
+//! exact proof. A periodic seam need not be a boundary, and a linear
+//! direction or a net without far rows cannot use this split.
+//!
 //! **Within the allowance.** A point of the face at parameter `t < t_1` reaches the face's
 //! boundary along the iso-line to the domain's side within `t_1 - a` in parameter (the
 //! face lies in the domain, so the side's point, if in the face, is on its boundary), so
@@ -286,15 +304,22 @@ fn tangent_reach(n: &NurbsSurface<3>, heights: &[Ivl], side: Side, allowed: f64)
     out.is_finite().then_some(out)
 }
 
-// A tangent side (two near rows) ending on another side (one
-// near column). The net can approach the plane along both at once.
-// For each other column j, let m_j > 0 bound the far rows below
-// and -d_j <= 0 the near rows. Reserve half of m_j to cover the
-// end column. The remaining half clears the tangent side once
-// F_2(u) / (1 - F_2(u)) > max_j 2 d_j / m_j. The reserve clears
-// the end column once F_1(v) / (1 - F_1(v)) > 2 d_end / min m_j,
-// since the end column's two near entries are nonnegative. Both
-// bounds hold off the union of the two strips, in either orientation.
+// Keep the cheap dimensions and seam checks common to the rough
+// filter and the exact two-strip proof.
+fn corner_axes(n: &NurbsSurface<3>, axis: ParamAxis) -> Option<(usize, usize, ParamAxis)> {
+    let (a, b, other) = match axis {
+        ParamAxis::U => (n.points().nrows(), n.points().ncols(), ParamAxis::V),
+        ParamAxis::V => (n.points().ncols(), n.points().nrows(), ParamAxis::U),
+    };
+    (a >= 3
+        && b >= 2
+        && n.knot_vector(axis).degree() >= 2
+        && n.period(axis).is_none()
+        && n.period(other).is_none())
+    .then_some((a, b, other))
+}
+
+// The two-strip bound from the module documentation, in either orientation.
 fn corner_strips(
     s: &Surface,
     n: &NurbsSurface<3>,
@@ -303,18 +328,7 @@ fn corner_strips(
     end_high: bool,
     allowed: f64,
 ) -> Option<[Option<(f64, Extent2d)>; 2]> {
-    let (a, b, other) = match side.axis {
-        ParamAxis::U => (n.points().nrows(), n.points().ncols(), ParamAxis::V),
-        ParamAxis::V => (n.points().ncols(), n.points().nrows(), ParamAxis::U),
-    };
-    // Clamping alone does not make the ends physical rims. A
-    // periodic parameter can continue across either chart cut.
-    if n.period(side.axis).is_some() || n.period(other).is_some() {
-        return None;
-    }
-    if a < 3 || b < 2 {
-        return None;
-    }
+    let (a, b, other) = corner_axes(n, side.axis)?;
     let end = if end_high { b - 1 } else { 0 };
     let height = |i: usize, j: usize| {
         let i = if side.high { a - 1 - i } else { i };
@@ -734,6 +748,9 @@ fn rows_may_clear(
     first: usize,
     corner: bool,
 ) -> bool {
+    if corner && corner_axes(n, side.axis).is_none() {
+        return false;
+    }
     let Some(rough) = rough else {
         return true;
     };
@@ -1129,6 +1146,19 @@ mod tests {
     /// The plane's point and unit normal, as the heights read them.
     fn at(p: &Plane) -> (Point3, Vec3) {
         (p.frame().origin(), p.frame().z().as_vec())
+    }
+
+    #[test]
+    fn a_bilinear_saddle_has_no_far_rows_for_a_corner() {
+        let k = || KnotVector::new(1, vec![0., 0., 1., 1.]).unwrap();
+        let pts = vec![[0., 0., -1.], [0., 1., 1.], [1., 0., 1.], [1., 1., -1.]];
+        let net = NurbsSurface::new(k(), k(), Net::new(2, 2, pts).unwrap(), None).unwrap();
+        let rough = rough_heights((Point3::ORIGIN, Vec3::Z), &net).unwrap();
+        for side in SIDES {
+            assert!(!far_rows_may_clear(&net, Some(&rough), side));
+            assert!(!rows_may_clear(&net, Some(&rough), side, 2, true));
+            assert!(!rows_may_clear(&net, None, side, 2, true));
+        }
     }
 
     #[test]
