@@ -842,6 +842,150 @@ fn recess_block(cx: &mut Cx<'_>) -> Brep {
     .body
 }
 
+fn round_recess(cx: &mut Cx<'_>) -> Brep {
+    let stock = recess_block(cx);
+    let ball = scx_make::sphere(&frame(6., 5., 8.), mm(7.), cx)
+        .unwrap()
+        .body;
+    let cut = scx_boolean::boolean(&stock, &ball, scx_boolean::BooleanOp::Subtract, cx)
+        .unwrap()
+        .body;
+    let side = side_at(&cut, Vec3::X);
+    let edge = cut
+        .edges()
+        .find(|e| {
+            matches!(
+                e.shape(),
+                scx_brep::EdgeShape::Curve {
+                    curve: scx_curve::Curve::Circle(_),
+                    ..
+                }
+            ) && e.fins().any(|u| u.face == side)
+        })
+        .unwrap()
+        .id();
+    scx_blend::blend(
+        &cut,
+        &[BlendAsk {
+            edges: vec![edge],
+            size: Size::Chamfer(scx_blend::Chamfer::Equal(mm(0.5))),
+            section: Section::Chord,
+        }],
+        cx,
+    )
+    .unwrap()
+    .done
+    .body
+    .compact()
+    .0
+}
+
+fn side_at(b: &Brep, n: Vec3) -> FaceId {
+    b.faces()
+        .find(|f| matches!(f.surface(), Surface::Plane(p) if p.frame().z().as_vec().dot(n)>0.99999))
+        .unwrap()
+        .id()
+}
+
+#[test]
+fn closing_and_reopening_the_window_of_a_recess() {
+    let doc = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&doc);
+    let stock = round_recess(cx);
+    let id = side_at(&stock, Vec3::Y);
+    let v = valid(&stock, cx);
+    let mut low = PlainCx::with_budget(1);
+    assert!(direct::move_faces(&stock, &[id], Motion::Offset(mm(0.5)), &mut low.cx(&doc)).is_err());
+    // Only the cap of height 0.25 is missing from the added slab.
+    let cap = std::f64::consts::PI * 0.25 * 0.25 * (7. - 0.25 / 3.);
+    let turn = Affine::rotation(Point3::ORIGIN, Vec3::new(1., 2., 3.), 0.51).unwrap();
+    let mirror = Affine::reflection(Point3::ORIGIN, Vec3::Z).unwrap();
+    for map in [Affine::translation(Vec3::ZERO), turn, mirror] {
+        let mut draft = stock.edit();
+        draft.transform(&map, &doc).unwrap();
+        let body = draft.finish(&doc).unwrap().0;
+        for replace in [false, true] {
+            let mut input = body.clone();
+            let mut pick = id;
+            for step in [0.5, -0.5, 0.5, -0.5] {
+                let f = input.face(pick).unwrap();
+                let Surface::Plane(plane) = f.surface() else {
+                    panic!()
+                };
+                let flip = if f.shell(scx_brep::FaceSide::Front).region().is_solid() {
+                    -1.
+                } else {
+                    1.
+                };
+                let shift = plane.frame().z().as_vec() * (step * flip);
+                let target = f
+                    .surface()
+                    .transformed(&Affine::translation(shift))
+                    .unwrap()
+                    .0;
+                let out = if replace {
+                    direct::replace_faces(&input, &[(pick, target)], cx)
+                } else {
+                    direct::move_faces(&input, &[pick], Motion::Offset(mm(step)), cx)
+                }
+                .unwrap();
+                no_tool(&out.changes);
+                let kept = out.changes.faces.kept(pick);
+                assert_eq!(kept.len(), 1);
+                pick = kept[0];
+                assert_eq!(
+                    out.body.face(pick).unwrap().loops().len(),
+                    if step > 0. { 1 } else { 2 }
+                );
+                let delta = if step > 0. {
+                    21. * 20. * step - cap
+                } else {
+                    0.
+                };
+                assert!((valid(&out.body, cx) - v - delta).abs() < 1e-6);
+                input = out.body;
+            }
+        }
+    }
+}
+
+#[test]
+fn cutting_through_the_conical_lip_of_a_recess() {
+    let doc = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&doc);
+    let b = round_recess(cx);
+    for n in [Vec3::X, Vec3::Y, Vec3::Z] {
+        let id = side_at(&b, n);
+        let plane = b
+            .face(id)
+            .unwrap()
+            .surface()
+            .transformed(&Affine::translation(n * (-0.5)))
+            .unwrap()
+            .0;
+        let split = scx_boolean::split(&b, &scx_boolean::Tool::Surface(&plane), cx).unwrap();
+        let (reference, _) = split.done.body.part(&split.back, &doc).unwrap();
+        let v = valid(&reference, cx);
+        let turn = Affine::rotation(Point3::ORIGIN, Vec3::new(1., 2., 3.), 0.51).unwrap();
+        let mirror = Affine::reflection(Point3::ORIGIN, Vec3::Z).unwrap();
+        for map in [Affine::translation(Vec3::ZERO), turn, mirror] {
+            let mut draft = b.edit();
+            draft.transform(&map, &doc).unwrap();
+            let body = draft.finish(&doc).unwrap().0;
+            let made = direct::move_faces(&body, &[id], Motion::Offset(mm(-0.5)), cx).unwrap();
+            no_tool(&made.changes);
+            // The top cut reaches both sides and leaves two planar islands.
+            assert_eq!(
+                made.changes.faces.kept(id).len(),
+                if n == Vec3::Z { 2 } else { 1 }
+            );
+            assert!((valid(&made.body, cx) - v).abs() < 1e-6);
+        }
+    }
+}
+
 fn bevel_id(body: &Brep) -> FaceId {
     body.faces()
         .find(|f| {
