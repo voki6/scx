@@ -867,3 +867,88 @@ fn adjacent_bevels_can_lose_their_shared_ends_together() {
         }
     }
 }
+
+#[test]
+fn a_wall_outside_the_strip_does_not_block_the_new_ridges() {
+    use scx_local::{DeleteRefusal, LocalError, LocalRefusal};
+    let d = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&d);
+    let b = cube(cx);
+    let slot = scx_make::block(&frame(-2., -3., -15.), [mm(4.), mm(6.), mm(30.)], cx)
+        .unwrap()
+        .body;
+    let rectangular = scx_boolean::boolean(&b, &slot, scx_boolean::BooleanOp::Subtract, cx)
+        .unwrap()
+        .body;
+    for blank in [bore(&b, 0., cx), bore(&b, 4.7, cx), rectangular] {
+        let want = valid(&blank, cx);
+        for count in 2..=4 {
+            let edges = blank
+                .face(top(&blank))
+                .unwrap()
+                .uses()
+                .map(scx_brep::Use::edge)
+                .filter(|e| (e.start().point() - e.end().point()).length() > 19.)
+                .take(count)
+                .map(scx_brep::Edge::id)
+                .collect();
+            let ask = BlendAsk {
+                edges,
+                size: Size::Chamfer(scx_blend::Chamfer::Equal(mm(2.))),
+                section: Section::Chord,
+            };
+            let cut = scx_blend::blend(&blank, &[ask], cx)
+                .unwrap()
+                .done
+                .body
+                .compact()
+                .0;
+            let ids: Vec<_> = cut.faces().filter(sloped).map(scx_brep::Face::id).collect();
+            assert_eq!(ids.len(), count);
+            for angle in [0., 0.84] {
+                let turn = Affine::rotation(Point3::ORIGIN, Vec3::new(1., 2., 3.), angle).unwrap();
+                let mut draft = cut.edit();
+                draft.transform(&turn, &d).unwrap();
+                let body = draft.finish(&d).unwrap().0;
+                for factor in [1., 1.05] {
+                    let by = Motion::Offset(mm(factor * 2f64.sqrt()));
+                    let out = direct::move_faces(&body, &ids, by, cx).unwrap();
+                    assert!((valid(&out.body, cx) - want).abs() < 1e-6);
+                    assert_eq!(out.body.faces().len(), blank.faces().len());
+                    no_tool(&out.changes);
+                }
+            }
+            if count != 4 {
+                continue;
+            }
+            for side in [0.5, 1.] {
+                // A disconnected solid lies inside the wedge the heal
+                // would fill, or cuts across both extended planes.
+                let block =
+                    scx_make::block(&frame(9.25, -0.5, 9.25), [mm(side), mm(1.), mm(side)], cx)
+                        .unwrap()
+                        .body;
+                let with = scx_boolean::boolean(&cut, &block, scx_boolean::BooleanOp::Union, cx)
+                    .unwrap()
+                    .body;
+                let faces: Vec<_> = with
+                    .faces()
+                    .filter(sloped)
+                    .map(scx_brep::Face::id)
+                    .collect();
+                assert_eq!(faces.len(), 4);
+                let closed = direct::move_faces(&with, &faces, Motion::Offset(mm(2.)), cx);
+                assert!(matches!(
+                    closed,
+                    Err(scx_offset::OffsetError::Local(LocalError::Refused(
+                        LocalRefusal::Delete(
+                            DeleteRefusal::PatchEnclosesFace { .. }
+                                | DeleteRefusal::PatchIntersectsFace { .. }
+                        )
+                    )))
+                ));
+            }
+        }
+    }
+}

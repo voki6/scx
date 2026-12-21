@@ -1508,16 +1508,47 @@ fn plan(
             }
         }
         meets.sort_unstable();
-        // A sphere or cylinder that keeps out of a convex set holding the filled material is
-        // clear of the heal, closures and caps alike (`filled_clear`, #19692).
-        let mut balls = BTreeSet::new();
+        // A sphere or cylinder can keep clear of the filled material
+        // (filled_clear, #19692). For a single strip, try pairing the
+        // ridges only if a face survived both coarse tests.
+        let strip = std::cell::OnceCell::new();
+        let mut apart = BTreeSet::new();
         for &f in &near {
             if filled_clear(body, f, &faces, held, zone, work.tol)? {
-                balls.insert(f);
+                apart.insert(f);
+                continue;
+            }
+            if faces.len() != gone.len() || gone.len() < 2 || plan.edges.len() != gone.len() {
+                continue;
+            }
+            work.stop.check().map_err(|_| LocalError::Stopped)?;
+            if strip.get().is_none() {
+                work.budget
+                    .charge(gone.len() as u64)
+                    .map_err(CurveError::Exhausted)?;
+            }
+            if let Some(parts) = strip.get_or_init(|| strip_boxes(body, gone, &plan)) {
+                let face = body.face(f).ok_or_else(|| absent(f.into()))?;
+                let mut clear = true;
+                for (frame, b) in parts {
+                    work.stop.check().map_err(|_| LocalError::Stopped)?;
+                    work.budget.charge(1).map_err(CurveError::Exhausted)?;
+                    if !frame
+                        .face(face, zone)
+                        .is_some_and(|own| own.are_disjoint(b, work.tol))
+                        && !misses_boxes(face.surface(), *frame, std::slice::from_ref(b), work.tol)
+                    {
+                        clear = false;
+                        break;
+                    }
+                }
+                if clear {
+                    apart.insert(f);
+                }
             }
         }
-        near.retain(|f| !balls.contains(f));
-        meets.retain(|f| !balls.contains(f));
+        near.retain(|f| !apart.contains(f));
+        meets.retain(|f| !apart.contains(f));
         // A cap is a new face where the deleted ones were: no neighbour moves, so the
         // closures' certificates (each about a neighbour's growth) do not speak for it, and a
         // face whose box meets its piece's is named.
@@ -1602,6 +1633,160 @@ fn plan(
         }
     }
     Ok(plan)
+}
+
+/// A planar strip can turn around an unrelated wall. Pair each deleted
+/// quadrilateral with its own new ridge. Each transverse edge must
+/// collapse to a single junction, and the two rails must be replaced
+/// on their original supports.
+/// Joining each old rail to its replacement sweeps a subset of the
+/// convex hull of the quad and the ridge. At the ends the same hull
+/// contains the closing triangle. Adjacent spans share the connector
+/// at their common junction. Straight spokes move along their lines.
+fn strip_boxes(body: &Brep, gone: &BTreeSet<FaceId>, plan: &Plan) -> Option<Vec<(Held, Extent3d)>> {
+    if gone.len() < 2
+        || plan.edges.len() != gone.len()
+        || !plan.fresh.is_empty()
+        || !plan.caps.is_empty()
+        || !plan.kept.is_empty()
+        || !plan.opened.is_empty()
+        || !plan.fuse.is_empty()
+        || !plan.poles.is_empty()
+        || !plan.ridges.is_empty()
+    {
+        return None;
+    }
+    let straight = |edge: scx_brep::Edge<'_>| {
+        matches!(
+            edge.shape(),
+            EdgeShape::Curve {
+                curve: Curve::Line(_),
+                ..
+            }
+        )
+    };
+    for (id, (curve, _)) in &plan.spokes {
+        if !matches!(curve, Curve::Line(_)) || !straight(body.edge(*id)?) {
+            return None;
+        }
+    }
+    // A replacement may be spliced into a surviving loop or
+    // inserted as part of a whole replacement loop.
+    let mut sides = vec![[None; 2]; plan.edges.len()];
+    let mut record = |i: usize, f| {
+        let slots = sides.get_mut(i)?;
+        *slots.iter_mut().find(|v| v.is_none())? = Some(f);
+        Some(())
+    };
+    for (&(f, _), edit) in &plan.edits {
+        for (ins, _) in edit.new.values().flatten() {
+            let Ins::New(i) = ins else {
+                return None;
+            };
+            record(*i, f)?;
+        }
+    }
+    for lp in &plan.loops {
+        for &(i, _) in &lp.uses {
+            record(i, lp.face)?;
+        }
+    }
+    let mut ridges = BTreeMap::new();
+    for ((curve, _, [a, b]), [l, r]) in plan.edges.iter().zip(sides) {
+        let mut pair = [l?, r?];
+        if !matches!(curve, Curve::Line(_)) || a == b {
+            return None;
+        }
+        pair.sort_unstable();
+        if ridges.insert((*a.min(b), *a.max(b)), pair).is_some() {
+            return None;
+        }
+    }
+    // When only one vertex survives, the other must disappear with
+    // the strip. A stationary spoke could otherwise be dragged along.
+    let mut mapped = BTreeMap::new();
+    let mut end = |e: scx_brep::Edge<'_>| {
+        let at = |v| {
+            let k = *plan.merges.get(&v).unwrap_or(&v);
+            plan.points.contains_key(&k).then_some(k)
+        };
+        let key = match (at(e.start().id()), at(e.end().id())) {
+            (Some(a), Some(b)) if a == b => Some(a),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            _ => None,
+        }?;
+        for v in [e.start(), e.end()] {
+            if mapped.insert(v.id(), key).is_some_and(|k| k != key) {
+                return None;
+            }
+            if at(v.id()).is_none()
+                && v.edges()
+                    .any(|edge| !edge.fins().any(|fin| gone.contains(&fin.face)))
+            {
+                return None;
+            }
+        }
+        Some(key)
+    };
+    let mut parts = Vec::with_capacity(gone.len());
+    for &g in gone {
+        let f = body.face(g)?;
+        if !matches!(f.surface(), Surface::Plane(_)) || f.loops().len() != 1 {
+            return None;
+        }
+        let mut edges = f.loops().next()?.uses();
+        if edges.len() != 4 {
+            return None;
+        }
+        let mut ring = [edges.next()?, edges.next()?, edges.next()?, edges.next()?];
+        let other = |u: scx_brep::Use<'_>| {
+            let e = u.edge();
+            if e.fins().len() != 2 || !straight(e) {
+                return None;
+            }
+            let n = e.fins().find(|fin| fin.face != g)?.face;
+            matches!(body.face(n)?.surface(), Surface::Plane(_)).then_some(n)
+        };
+        let i = ring
+            .iter()
+            .position(|&u| other(u).is_some_and(|k| gone.contains(&k)))?;
+        ring.rotate_left(i);
+        let [a, r, b, s] = ring;
+        other(b)?;
+        let mut walls = [other(r)?, other(s)?];
+        walls.sort_unstable();
+        let (x, y) = (end(a.edge())?, end(b.edge())?);
+        if walls[0] == walls[1]
+            || walls.iter().any(|k| gone.contains(k))
+            || ridges.remove(&(x.min(y), x.max(y)))? != walls
+        {
+            return None;
+        }
+        // A single world box can still span the middle of a turned
+        // part. Bound each strip along its ridge and a support normal.
+        let normal = |id| {
+            let Surface::Plane(p) = body.face(id)?.surface() else {
+                return None;
+            };
+            Some(*p.frame().z())
+        };
+        let z = normal(walls[0])?;
+        let along = z.cross(normal(walls[1])?);
+        if along.length() < 1e-6 {
+            return None;
+        }
+        let across = *z.cross(along).normalized()?;
+        let frame = Held::along([across.cross(z), across, z]);
+        let old = ring.map(|u| u.start().point());
+        let points = [*plan.points.get(&x)?, *plan.points.get(&y)?];
+        let grow = body.resolution().zone().mm() + f.accuracy().map_or(0., |a| a.length().mm());
+        let area = frame.hull(old.into_iter().chain(points))?.expanded(grow)?;
+        parts.push((frame, area));
+    }
+    if !plan.points.keys().all(|v| mapped.contains_key(v)) {
+        return None;
+    }
+    ridges.is_empty().then_some(parts)
 }
 
 /// Whether the heal shows no contact with the polygon face `f` (a plane's, every edge a
