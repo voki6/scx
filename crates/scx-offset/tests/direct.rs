@@ -986,6 +986,123 @@ fn cutting_through_the_conical_lip_of_a_recess() {
     }
 }
 
+fn window_stock(cx: &mut Cx<'_>, y: f64) -> Brep {
+    let stock = recess_block(cx);
+    let ball = scx_make::sphere(&frame(6., y, 8.), mm(7.), cx)
+        .unwrap()
+        .body;
+    scx_boolean::boolean(&stock, &ball, scx_boolean::BooleanOp::Subtract, cx)
+        .unwrap()
+        .body
+        .compact()
+        .0
+}
+
+#[test]
+fn the_two_sides_of_a_block_can_move_past_a_window_and_back() {
+    let doc = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&doc);
+    let stock = window_stock(cx, 5.);
+    let side = side_at(&stock, Vec3::Y);
+    let back = side_at(&stock, -Vec3::Y);
+    let cap = std::f64::consts::PI * 0.25 * 0.25 * (7. - 0.25 / 3.);
+    let v = valid(&stock, cx);
+    let turn = Affine::rotation(Point3::ORIGIN, Vec3::new(1., 2., 3.), 0.51).unwrap();
+    let mirror = Affine::reflection(Point3::ORIGIN, Vec3::Z).unwrap();
+    for map in [Affine::translation(Vec3::ZERO), turn, mirror] {
+        let mut draft = stock.edit();
+        draft.transform(&map, &doc).unwrap();
+        let body = draft.finish(&doc).unwrap().0;
+        for rev in [false, true] {
+            let mut input = body.clone();
+            let ids = if rev { [back, side] } else { [side, back] };
+            let mut prev = 0.;
+            for target in [0.5, 0., 0.25, 0.5, 0.25, 0.] {
+                let shift = map.apply_vec(Vec3::Y) * (target - prev);
+                let out = direct::move_faces(&input, &ids, Motion::Translate(shift), cx).unwrap();
+                no_tool(&out.changes);
+                for id in ids {
+                    assert_eq!(out.changes.faces.kept(id), vec![id]);
+                }
+                assert_eq!(
+                    out.body.face(side).unwrap().loops().len(),
+                    if target > 0.25 { 1 } else { 2 }
+                );
+                let delta = if target == 0. { 0. } else { cap };
+                assert!((valid(&out.body, cx) - v + delta).abs() < 1e-6);
+                input = out.body;
+                prev = target;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_moved_spherical_cut_matches_subtracting_it_last() {
+    let doc = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&doc);
+    let mut b = window_stock(cx, 5.);
+    let mut y = 5.;
+    for next in [4.5, 5., 4.75, 4.5, 4.75, 5.] {
+        let sphere = b
+            .faces()
+            .find(|f| matches!(f.surface(), Surface::Sphere(_)))
+            .unwrap()
+            .id();
+        let want = window_stock(cx, next);
+        let out =
+            direct::move_faces(&b, &[sphere], Motion::Translate(Vec3::Y * (next - y)), cx).unwrap();
+        assert_eq!(out.changes.faces.kept(sphere), vec![sphere]);
+        assert_eq!(out.body.edges().len(), want.edges().len());
+        assert!((valid(&out.body, cx) - valid(&want, cx)).abs() < 1e-6);
+        no_tool(&out.changes);
+        b = out.body;
+        y = next;
+    }
+}
+
+#[test]
+fn an_existing_tangent_window_keeps_its_edge_and_vertex_lineage() {
+    let doc = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&doc);
+    let b = window_stock(cx, 4.75);
+    let id = side_at(&b, Vec3::Y);
+    let rim = b
+        .face(id)
+        .unwrap()
+        .loops()
+        .find(|lp| lp.len() == 1)
+        .unwrap()
+        .uses()
+        .next()
+        .unwrap()
+        .edge();
+    let v = valid(&b, cx);
+    for scale in [0.99, 1.02] {
+        let a = Affine::from_axes(
+            Vec3::X * scale,
+            Vec3::Y * scale,
+            Vec3::Z * scale,
+            Point3::ORIGIN,
+        );
+        let mut supports = b
+            .faces()
+            .map(|f| (f.id(), f.surface().transformed(&a).unwrap().0))
+            .collect::<Vec<_>>();
+        for _ in 0..2 {
+            let out = direct::replace_faces(&b, &supports, cx).unwrap();
+            assert_eq!(out.changes.edges.kept(rim.id()).len(), 1);
+            assert_eq!(out.changes.vertices.kept(rim.start().id()).len(), 1);
+            assert!((valid(&out.body, cx) - v * scale * scale * scale).abs() < 1e-6);
+            no_tool(&out.changes);
+            supports.reverse();
+        }
+    }
+}
+
 fn bevel_id(body: &Brep) -> FaceId {
     body.faces()
         .find(|f| {

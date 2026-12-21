@@ -40,6 +40,7 @@ use crate::OffsetError;
 mod end;
 mod feature;
 mod return_bevel;
+mod window;
 
 /// Move a selection as one operation, preserving the sizes of recognised
 /// adjacent rounds. Use the same input for each sample of a drag.
@@ -260,18 +261,7 @@ fn bare(
     {
         return Ok(own(made));
     }
-    stage(
-        cx,
-        &mut cx.budget(),
-        |cx| {
-            match request {
-                Request::Motion(by) => scx_local::move_faces(body, faces, by, cx),
-                Request::Supports(with) => scx_local::replace_faces(body, with, cx).map(Done::kind),
-            }
-            .map_err(OffsetError::Local)
-        },
-        |d| Some(&d.report),
-    )
+    window::local(body, faces, request, cx, &mut cx.budget())
 }
 
 /// Replacement faces already name their original supports. The tool
