@@ -1,5 +1,5 @@
 // Written for solidcorex. Apache-2.0.
-//! Reuse accepted interior triangle readings across edits of an analytic
+//! Reuse accepted interior triangle readings across edits of a curved
 //! face. Rebuild the boundary and triangulation normally. Only points
 //! appended by the initial lattice have no wire, pole or crease semantics
 //! and are exactly the surface at their parameters.
@@ -21,13 +21,22 @@ struct Entry {
 // The inputs of the bound, including the sampled fallback. The body's
 // spacing cap only places points; the refinement cap governs later rounds.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Bounds {
-    zone: f64,
-    chord: f64,
-    edge: Option<f64>,
-    angle: Option<f64>,
-    floor: f64,
-    folds: bool,
+pub(crate) enum Bounds {
+    Analytic {
+        zone: f64,
+        chord: f64,
+        edge: Option<f64>,
+        angle: Option<f64>,
+        floor: f64,
+        folds: bool,
+    },
+    Sampled {
+        zone: f64,
+        chord: f64,
+        edge: Option<f64>,
+        floor: f64,
+        mode: scx_num::cert::Proofs,
+    },
 }
 
 #[derive(Debug)]
@@ -40,22 +49,32 @@ pub(crate) struct Checks {
     pub(crate) hits: usize,
 }
 
+impl Bounds {
+    pub(super) fn analytic(rules: &Rules) -> Self {
+        Bounds::Analytic {
+            zone: rules.zone,
+            chord: rules.chord,
+            edge: rules.edge,
+            angle: rules.angle,
+            floor: rules.floor,
+            folds: rules.folds,
+        }
+    }
+}
 impl Checks {
-    pub(super) fn new(surface: &Surface, rules: &Rules, first: usize, points: &[Point2]) -> Self {
-        Self {
-            surface: surface.clone(),
-            bounds: Bounds {
-                zone: rules.zone,
-                chord: rules.chord,
-                edge: rules.edge,
-                angle: rules.angle,
-                floor: rules.floor,
-                folds: rules.folds,
-            },
-            first,
-            points: points.to_vec(),
-            buckets: Vec::new(),
-            hits: 0,
+    pub(crate) fn prepare(s: &mut super::Points, surface: &Surface, first: usize, bounds: Bounds) {
+        if s.shape.is_none()
+            && let Some(points) = s.uv.get(first..)
+            && (513..=s.interior.allowance.min(usize::from(u16::MAX))).contains(&points.len())
+        {
+            s.interior.checks = Some(std::sync::Arc::new(Self {
+                surface: surface.clone(),
+                bounds,
+                first,
+                points: points.to_vec(),
+                buckets: Vec::new(),
+                hits: 0,
+            }));
         }
     }
 

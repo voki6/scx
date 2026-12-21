@@ -135,6 +135,58 @@ fn unchanged_net_replays_only_equivalent_divisions() {
 }
 
 #[test]
+fn a_moving_trim_reuses_only_common_triangles_of_the_same_net() {
+    use scx_num::frame::Frame;
+    use scx_tess::{DisplayCache, display_mesh, display_mesh_cached};
+    use scx_testkit::bodies::made::cut_sphere;
+    let doc = Document::default();
+    let mm = Length::from_mm;
+    let make = |radius, offset| {
+        let made = cut_sphere(&Frame::WORLD, mm(radius), mm(offset), &doc).unwrap();
+        let id = made.faces.sphere;
+        let f = made.body.face(id).unwrap();
+        let surface = Surface::Nurbs(Arc::new(
+            f.surface().to_nurbs(&f.uv_box().unwrap()).unwrap(),
+        ));
+        let mut d = made.body.into_draft();
+        d.face_mut(id).unwrap().surface = surface;
+        d.finish(&doc).map_err(|e| e.cause).unwrap().0
+    };
+    let a = make(10., 6.);
+    let b = make(10., 5.9);
+    let other = make(10.2, 5.9);
+    let mut cache = DisplayCache::default();
+    let stop = Stop::new();
+    let fine = spec(0.01);
+    let coarse = spec(0.03);
+    let edge = spec(0.01).with_edge_length(mm(0.8)).unwrap();
+    let floor = spec(0.01).with_angle_floor(mm(0.003)).unwrap();
+    for (body, ask, common) in [
+        (&a, &fine, false),
+        (&b, &fine, true),
+        (&a, &fine, true),
+        (&b, &floor, false),
+        (&a, &edge, false),
+        (&b, &coarse, false),
+        (&other, &coarse, false),
+    ] {
+        let mut fresh = Budget::unlimited();
+        let full = display_mesh(body, ask, &mut fresh, &stop).unwrap();
+        let mut budget = Budget::new(fresh.used());
+        let got = display_mesh_cached(body, ask, &mut cache, &mut budget, &stop).unwrap();
+        assert_eq!(got, full);
+        assert_eq!(budget.used(), fresh.used());
+        if common {
+            assert_eq!(cache.reused_grids(), 1);
+            assert!(cache.reused_triangle_checks() > 100);
+            assert!(cache.reused_triangle_checks() < got.0.triangles().len());
+        } else {
+            assert_eq!(cache.reused_triangle_checks(), 0);
+        }
+    }
+}
+
+#[test]
 fn a_nurbs_top_meshes_closed_within_the_chord() {
     let (body, top) = bumped();
     let acc = RelAccuracy::new(1e-10).unwrap();

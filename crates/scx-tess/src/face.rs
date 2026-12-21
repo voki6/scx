@@ -2151,6 +2151,7 @@ fn grid_face(
     let id = face.id();
     let surface = face.surface();
     let chord = gather(mesh, lines, face, s, &|a, b| grid.pole_steps(a, b))?;
+    let first = s.uv.len();
     grid.lattice(surface, s, budget)
         .map_err(|needed| crate::grid::too_many(face_index(id), needed, budget))?;
     // A crease not kept as edges leaves both bounds unproved across it: the chord's Taylor
@@ -2177,6 +2178,8 @@ fn grid_face(
     // splits both, then read back off the triangles.
     if let Some(g) = guides {
         g.place(mesh, lines, face, s, grid, budget)?;
+    } else {
+        grid.remember_lattice(surface, s, first);
     }
     let from = mesh.triangles.len();
     let side = |c: &Corners, i: usize, j: usize| side_folds(surface, c, i, j);

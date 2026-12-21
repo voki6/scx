@@ -133,7 +133,9 @@ impl DisplayCache {
             }
             let prev = prior
                 .and_then(|s| s.body.face(f.id()))
-                .filter(|before| f.same_content(*before))
+                // Grid::sampled rechecks the trimmed parameter box. A
+                // different inner loop need not invalidate the net itself.
+                .filter(|before| f.surface() == before.surface())
                 .and_then(|_| old.get(&f.id()));
             if let Some((grid, reused)) = grids.prepare(f, spec, prev) {
                 *kept += usize::from(reused);

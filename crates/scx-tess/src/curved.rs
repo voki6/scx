@@ -36,7 +36,7 @@
 //! its centroid as a new point and the face is triangulated again, at most [`ROUNDS`] times.
 
 mod history;
-pub(crate) use history::Checks;
+pub(crate) use history::{Bounds as TriangleBounds, Checks};
 
 use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::collections::HashMap;
@@ -2234,16 +2234,11 @@ pub(crate) fn curved_face(
     // they need every reading, including intermediate failed sag tests.
     if sampled
         && !rules.shaped
-        && s.shape.is_none()
         && !rules.ask.is_set()
         && s.spacing.is_none()
         && s.creases.is_empty()
-        && let Some(points) = s.uv.get(first..)
-        && (513..=s.interior.allowance.min(usize::from(u16::MAX))).contains(&points.len())
     {
-        s.interior.checks = Some(std::sync::Arc::new(Checks::new(
-            surface, rules, first, points,
-        )));
+        Checks::prepare(s, surface, first, TriangleBounds::analytic(rules));
     }
     refine(
         mesh,
