@@ -200,8 +200,28 @@ pub(super) fn recess(
     if d > 0. {
         return super::return_bevel::restore(b, id, p, n, d, request, cx);
     }
-    if crosses(b, face, p, n, d).is_none() {
+    let Some(cut) = crosses(b, face, p, n, d) else {
         return Ok(None);
+    };
+    let mut budget = cx.budget();
+    if let Cut::Windows(count) = cut {
+        // Only new inner loops meet the cut. Keep all other faces in
+        // place. A split or a chart seam can still need a full section.
+        match super::window::local(b, &[id], request, cx, &mut budget) {
+            Ok(made)
+                if made
+                    .body
+                    .face(id)
+                    .is_some_and(|f| f.loops().len() == count + 1) =>
+            {
+                return Ok(Some(made));
+            }
+            Ok(_)
+            | Err(
+                OffsetError::Unsupported(_) | OffsetError::Local(scx_local::LocalError::Refused(_)),
+            ) => {}
+            Err(e) => return Err(e),
+        }
     }
     let translated;
     let target = if let super::Request::Supports([(_, target)]) = request {
@@ -219,7 +239,7 @@ pub(super) fn recess(
     };
     let behind = plane.frame().z().as_vec().dot(n) > 0.;
     let stock = Done::new(b.clone(), scx_brep::Changes::default(), Report::empty(0));
-    section(stock, id, target, behind, cx, cx.budget())
+    section(stock, id, target, behind, cx, budget)
 }
 
 fn edge_height(
@@ -265,13 +285,18 @@ fn edge_height(
         .filter(|h| h.is_finite())
 }
 
+enum Cut {
+    Section,
+    Windows(usize),
+}
+
 fn crosses(
     b: &Brep,
     face: scx_brep::Face<'_>,
     p: scx_num::vector3d::Point3,
     n: scx_num::vector3d::Vec3,
     d: f64,
-) -> Option<()> {
+) -> Option<Cut> {
     let zone = b.resolution().zone().mm();
     let mut pockets = BTreeSet::new();
     let mut walls = BTreeSet::new();
@@ -323,6 +348,7 @@ fn crosses(
             pockets.insert(f.id());
         }
     }
+    let mut isolated = pockets.is_empty() && face.loops().len() == 1;
     // A round cavity can first meet the plane in its interior, with no
     // old rim to follow. Test the support point on the *trimmed* sphere
     // and its projection on the selected face, not just their boxes.
@@ -368,6 +394,12 @@ fn crosses(
             // An edge between two inward round walls has no planar
             // neighbour to check it. Bound that ridge here instead.
             for u in f.uses() {
+                // Seams and collapsed poles are internal to the spherical
+                // chart. Only a rim shared with another face can end
+                // this window on an existing boundary.
+                if isolated && u.edge().fins().any(|fin| fin.face != f.id()) {
+                    isolated = edge_height(u.edge(), p, n).is_some_and(|h| h < d - zone);
+                }
                 if u.edge()
                     .fins()
                     .any(|fin| fin.face != f.id() && pockets.contains(&fin.face))
@@ -397,7 +429,11 @@ fn crosses(
             }
         }
     }
-    Some(())
+    Some(if isolated {
+        Cut::Windows(pockets.len())
+    } else {
+        Cut::Section
+    })
 }
 
 #[cfg(test)]

@@ -931,6 +931,11 @@ fn closing_and_reopening_the_window_of_a_recess() {
                 }
                 .unwrap();
                 no_tool(&out.changes);
+                // Adding or retiring an isolated rim leaves the face
+                // identities intact, including the opposite wall.
+                for original in input.faces() {
+                    assert_eq!(out.changes.faces.kept(original.id()), vec![original.id()]);
+                }
                 let kept = out.changes.faces.kept(pick);
                 assert_eq!(kept.len(), 1);
                 pick = kept[0];
