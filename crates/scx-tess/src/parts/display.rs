@@ -154,7 +154,7 @@ impl DisplayCache {
         self.reused
     }
 
-    /// Initial point insertions retained inside faces which needed
+    /// Initial point insertions retained inside planar faces which needed
     /// meshing, excluding whole faces counted by [`Self::reused_faces`].
     #[must_use]
     pub const fn reused_insertions(&self) -> usize {

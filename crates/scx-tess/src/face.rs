@@ -2445,7 +2445,7 @@ fn plane_face(
     let chord = plane_boundary(mesh, line_of, face, plane, s)?;
 
     let made = interior
-        .initial(&s.uv, &s.segments, lenient, budget)
+        .initial_flat(&s.uv, &s.segments, lenient, budget)
         .and_then(|mut t| {
             // The pin's flat fill, not on a lenient fill (its `lenient == Lenient::No`).
             if fill == PlaneFill::Flat && lenient == Lenient::No {

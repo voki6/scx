@@ -1425,8 +1425,7 @@ fn display_scale(
     }
 }
 
-/// A display's partial triangulation cache, independent of surface kind.
-/// The inputs here are the actual chart points, after scaling and warping.
+/// Insertion history for a display's large planar charts.
 #[derive(Default)]
 pub(crate) struct Interior {
     pub(crate) allowance: usize,
@@ -1435,14 +1434,14 @@ pub(crate) struct Interior {
 }
 
 impl Interior {
-    pub(crate) fn initial(
+    pub(crate) fn initial_flat(
         &mut self,
         xy: &[Point2],
         segments: &[[u32; 2]],
         lenient: Lenient,
         budget: &mut Budget,
     ) -> Result<Triangulation, CdtError> {
-        // Small repeated patches have their own single-seed shortcut.
+        // Avoid recording small charts where setup dominates.
         if !(513..=self.allowance).contains(&xy.len()) || lenient == Lenient::Yes {
             return Triangulation::new(xy, segments, lenient, budget);
         }
@@ -1641,9 +1640,9 @@ impl Points {
         // repeat, so unrelated faces need no copy of the triangulation.
         const MAX_SEED: usize = 512;
         if self.xy.len() > MAX_SEED || self.segments.len() > MAX_SEED {
-            return self
-                .interior
-                .initial(&self.xy, &self.segments, self.lenient, budget);
+            // On large curved charts, recording the initial insertions
+            // costs more than the blocks recovered across trim edits.
+            return Triangulation::new(&self.xy, &self.segments, self.lenient, budget);
         }
         let seed = self.seed.get_or_insert_default();
         let same =
@@ -5571,6 +5570,24 @@ mod tests {
     use scx_surface::Cylinder;
 
     use super::*;
+
+    #[test]
+    fn large_curved_charts_skip_recording_even_with_space_left() {
+        let mut s = Points::default();
+        s.interior.allowance = 2048;
+        for i in 0..600_u32 {
+            let t = f64::from(i) * TAU / 600.;
+            let r = if i % 2 == 0 { 1. } else { 1.01 };
+            s.xy.push(Point2::new(r * cos(t), r * sin(t)));
+            s.segments.push([i, (i + 1) % 600]);
+        }
+        let mut work = Budget::unlimited();
+        let triangles = s.initial(&mut work).unwrap().triangles().unwrap();
+        assert_eq!(triangles.len(), 598);
+        assert!(s.interior.made.is_none());
+        let mut short = Budget::new(work.used() - 1);
+        assert!(s.initial(&mut short).is_err());
+    }
 
     #[test]
     fn repeated_charts_start_fresh_and_charge_the_same_work() {
