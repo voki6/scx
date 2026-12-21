@@ -11,6 +11,13 @@ use scx_num::vector3d::Point3;
 use scx_surface::Surface;
 use std::sync::Arc;
 
+// Share the two display rounds' site allowance. A single large display
+// may borrow the unused space without increasing the two-round bound.
+const SITES: usize = 65_536;
+fn remaining(other: usize) -> usize {
+    (2 * SITES).saturating_sub(other)
+}
+
 /// Optional cache for [`crate::display_mesh_cached`]. A clone shares
 /// immutable snapshots. Updating either copy leaves the other alone.
 /// When alternating quality levels, one additional first round can
@@ -38,6 +45,7 @@ type SampleGrids = Arc<std::collections::BTreeMap<scx_brep::FaceId, crate::grid:
 #[derive(Debug)]
 struct Snapshot {
     retainable: bool,
+    sites: usize,
     body: Brep,
     spec: TessSpec,
     most: f64,
@@ -245,7 +253,7 @@ impl DisplayCache {
     }
 
     pub(crate) fn prepare_interior(&self, face: scx_brep::FaceId, points: &mut Points) {
-        points.interior.allowance = self.available;
+        points.interior.allowance = self.available.min(SITES);
         let prior = self
             .last
             .as_ref()
@@ -282,7 +290,7 @@ impl DisplayCache {
         self.lattice_points = 0;
         // Bound the additional history independently of the face count.
         self.available = if spec.min_angle().is_none() && spec.size_field().is_none() {
-            65536
+            remaining(self.other.as_ref().map_or(0, |(s, _)| s.sites))
         } else {
             0
         };
@@ -454,13 +462,26 @@ impl DisplayCache {
                 *slot = Part::of(m.clone(), mesh, points);
             }
         }
-        let retainable = mesh.positions.len() <= 65536
+        // Count only histories actually kept. Unmeshed faces and ones
+        // awaiting repairs can spend working space without entering the
+        // snapshot. Leave room for a full round at the other quality.
+        let sites = saved
+            .iter()
+            .flatten()
+            .map(|p| {
+                p.notes.interior.as_ref().map_or(0, |i| i.len())
+                    + p.notes.checks.as_ref().map_or(0, |c| c.len())
+            })
+            .sum();
+        let retainable = sites <= SITES
+            && mesh.positions.len() <= 65536
             && mesh.triangles.len() <= 131072
             && saved.len() <= 65536
             && mesh.edges.len() <= 65536
             && lines.params.iter().any(|p| !p.is_empty());
         self.last = Some(Arc::new(Snapshot {
             retainable,
+            sites,
             body: body.clone(),
             spec: spec.clone(),
             most,
@@ -598,6 +619,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn alternate_displays_share_the_bounded_site_history() {
+        use scx_testkit::bodies::made::cut_sphere;
+        let doc = Document::default();
+        let mm = Length::from_mm;
+        let body = cut_sphere(&Frame::WORLD, mm(10.), mm(6.), &doc)
+            .unwrap()
+            .body;
+        let stop = Stop::new();
+        let mut cache = DisplayCache::default();
+        for (i, c) in [0.02, 0.04, 0.02, 0.04, 0.025].into_iter().enumerate() {
+            let spec = TessSpec::new(mm(c), doc.resolution()).unwrap();
+            let mut plain = Budget::unlimited();
+            let expected = display_mesh(&body, &spec, &mut plain, &stop).unwrap();
+            let mut budget = Budget::new(plain.used());
+            let got = display_mesh_cached(&body, &spec, &mut cache, &mut budget, &stop).unwrap();
+            assert_eq!(got, expected);
+            assert_eq!(budget.used(), plain.used());
+            let primary = cache.last.as_ref().unwrap().sites;
+            let reserved = cache.other.as_ref().map_or(0, |(s, _)| s.sites);
+            assert!(primary > 0);
+            assert_eq!(reserved > 0, i != 0);
+            assert_eq!(cache.available + primary + reserved, 2 * SITES);
+        }
+        assert_eq!(remaining(0), 2 * SITES);
+        assert_eq!(remaining(SITES), SITES);
+        assert_eq!(remaining(2 * SITES), 0);
     }
 
     #[test]
