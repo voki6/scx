@@ -250,3 +250,76 @@ fn replacing_a_sector_wall_keeps_its_major_arc() {
     assert!(local.body.same_content(&done.body));
     check_arcs(&done.body, 6., 3. * FRAC_PI_2, cx);
 }
+
+#[test]
+fn an_open_round_must_touch_both_walls_even_in_a_group() {
+    use scx_offset::{BlendWhy, OffsetError, OffsetUnsupported, direct::replace_faces};
+
+    let doc = Document::default();
+    let mut scratch = PlainCx::new();
+    let cx = &mut scratch.cx(&doc);
+    let body = rounded(1., false, cx);
+    let round = body.face(cylinder(&body)).unwrap();
+    let plane = |axis: V| {
+        body.faces().find(|f| {
+        matches!(f.surface(), Surface::Plane(p) if p.frame().z().as_vec().dot(axis) > 0.99)
+    }).unwrap()
+    };
+    let top = plane(V::Z);
+    let end = plane(V::X);
+    let translate = |v| Affine::from_axes(V::X, V::Y, V::Z, P::ORIGIN + v);
+    let turn = Affine::rotation(P::new(0., -6., 10.), V::Y, 0.05).unwrap();
+    let request = |c: &Affine, lid: &Affine| {
+        [
+            (round.id(), round.surface().transformed(c).unwrap().0),
+            (top.id(), top.surface().transformed(lid).unwrap().0),
+            (
+                end.id(),
+                end.surface().transformed(&translate(V::X * 0.2)).unwrap().0,
+            ),
+        ]
+    };
+    for reverse in [false, true] {
+        let mut good = request(&turn, &turn);
+        if reverse {
+            good.reverse();
+        }
+        let local = scx_local::replace_faces(&body, &good, cx).unwrap();
+        let done = replace_faces(&body, &good, cx).unwrap();
+        assert!(local.body.same_content(&done.body));
+        let checked = scx_check::check(&done.body, cx, scx_check::Scope::Full).unwrap();
+        assert!(checked.is_clean() && checked.class == scx_check::Class::Solid);
+        let f = done.body.face(cylinder(&done.body)).unwrap();
+        let mut count = 0;
+        for u in f.uses() {
+            if matches!(
+                scx_bodyq::tangent_all_along(
+                    &done.body,
+                    u.edge().id(),
+                    scx_local::TANGENT_ANGLE,
+                    &mut Budget::unlimited(),
+                    &Stop::new()
+                )
+                .unwrap(),
+                scx_bodyq::Tangency::Tangent { .. }
+            ) {
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2);
+
+        // Both motions preserve the top contact. One changes the distance
+        // to the fixed wall, the other tilts the axis into that wall.
+        for motion in [
+            translate(-V::Y * 0.03),
+            Affine::rotation(P::new(-10., -6., 10.), V::Z, 0.001).unwrap(),
+        ] {
+            let mut bad = request(&motion, &translate(V::X * 0.));
+            if reverse {
+                bad.reverse();
+            }
+            assert!(matches!(replace_faces(&body, &bad, cx),
+                Err(OffsetError::Unsupported(OffsetUnsupported::Blend{face,why:BlendWhy::Supports})) if face==round.id()));
+        }
+    }
+}
