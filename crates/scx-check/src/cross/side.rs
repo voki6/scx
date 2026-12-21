@@ -210,8 +210,11 @@ pub(super) fn meets_near_sides_only(
 // Choose K,L so every far height covers A^2/K and B_i^2/L.
 // For the entire path back to the rim, the A contribution is at most
 // sqrt((p^2 c/b) K D) by Cauchy-Schwarz, the B contribution at most
-// sqrt(L D) since B_i is nondecreasing in i. A trim can interrupt the path,
-// so allow twice their sum to reach its first boundary.
+// sqrt(L D) since B_i is nondecreasing in i. A trim can interrupt the path.
+// For the far rows allow twice their bound, once at each endpoint. The first
+// row moves along a fixed vector at fixed transverse parameter. Both its
+// coefficients N_1 lie in [0, F_1(t)] for t at the common point, so their
+// difference costs just one copy of the first bound.
 fn tangent_reach(n: &NurbsSurface<3>, heights: &[Ivl], side: Side, allowed: f64) -> Option<f64> {
     let Side { way, axis, high } = side;
     if n.period(ParamAxis::U).is_some()
@@ -299,8 +302,9 @@ fn tangent_reach(n: &NurbsSurface<3>, heights: &[Ivl], side: Side, allowed: f64)
             }
         }
     }
-    let dist = (factor * Ivl::from(k) * lift).sqrt() + (Ivl::from(l) * lift).sqrt();
-    let out = (Ivl::from(2.) * dist).hi;
+    let first = (factor * Ivl::from(k) * lift).sqrt();
+    let far = (Ivl::from(l) * lift).sqrt();
+    let out = (first + Ivl::from(2.) * far).hi;
     out.is_finite().then_some(out)
 }
 
@@ -1326,6 +1330,16 @@ mod tests {
                 };
                 let net = patch(4e-15);
                 for (a, b) in [(&net, &floor()), (&floor(), &net)] {
+                    // An intervening trim leaves only this much room to reach it.
+                    let room = if reverse { 5.2e-6 } else { 6e-6 };
+                    assert!(meets_near_sides_only(
+                        a,
+                        b,
+                        [unit(), unit()],
+                        NO_PADS,
+                        ALLOWED,
+                        |_, _, left| left >= ALLOWED - room
+                    ));
                     assert!(meets(a, b));
                     assert!(!meets_near_sides_only(
                         a,
