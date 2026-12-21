@@ -991,6 +991,58 @@ fn cutting_through_the_conical_lip_of_a_recess() {
     }
 }
 
+#[test]
+fn several_windows_of_the_same_face_keep_their_winding_on_return() {
+    let doc = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&doc);
+    for gap in [0.02, 0.07, 0.12] {
+        let mut b = scx_make::block(&frame(-20., -10., -10.), [mm(40.), mm(20.), mm(20.)], cx)
+            .unwrap()
+            .body;
+        for x in [-8., 8.] {
+            let ball = scx_make::sphere(&frame(x, 5. + gap, 8.), mm(5.), cx)
+                .unwrap()
+                .body;
+            b = scx_boolean::boolean(&b, &ball, scx_boolean::BooleanOp::Subtract, cx)
+                .unwrap()
+                .body;
+        }
+        let v = valid(&b, cx);
+        let pick = side_at(&b, Vec3::Y);
+        let back = side_at(&b, -Vec3::Y);
+        for distance in [0.25, -0.25, 0.5, -0.5, 1., -1.] {
+            let made =
+                direct::move_faces(&b, &[pick], Motion::Translate(Vec3::Y * distance), cx).unwrap();
+            assert_eq!(made.changes.faces.touch(back), None);
+            for original in b.faces() {
+                assert_eq!(made.changes.faces.kept(original.id()), vec![original.id()]);
+            }
+            for sphere in made
+                .body
+                .faces()
+                .filter(|f| matches!(f.surface(), Surface::Sphere(_)))
+            {
+                for lp in sphere.loops().skip(1) {
+                    assert_eq!(lp.record().is_outer(sphere.surface()), Some(false));
+                }
+            }
+            b = made.body;
+            let want = if distance > 0. {
+                800. * distance - 2. * std::f64::consts::PI * gap * gap * (5. - gap / 3.)
+            } else {
+                0.
+            };
+            let delta = valid(&b, cx) - v;
+            assert!((delta - want).abs() < 1e-6);
+            assert_eq!(
+                b.face(pick).unwrap().loops().len(),
+                if distance > 0. { 1 } else { 3 }
+            );
+        }
+    }
+}
+
 fn window_stock(cx: &mut Cx<'_>, y: f64) -> Brep {
     let stock = recess_block(cx);
     let ball = scx_make::sphere(&frame(6., y, 8.), mm(7.), cx)

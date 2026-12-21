@@ -135,14 +135,18 @@ fn closing(b: &Brep, ids: &[FaceId], request: Request<'_>) -> Option<Vec<Window>
             {
                 continue;
             }
-            if lp.record().is_outer(f.surface()) != Some(false) {
+            // A finished face lists its outer loop first if it has
+            // one. Only the first loop can need a separate area test.
+            if i == 0 && lp.record().is_outer(f.surface()) != Some(false) {
                 return None;
             }
-            let j = g.loops().position(|l| {
-                l.len() == 1
-                    && l.uses().any(|u| u.edge().id() == edge.id())
-                    && l.record().is_outer(g.surface()) == Some(false)
-            })?;
+            let (j, other_loop) = g
+                .loops()
+                .enumerate()
+                .find(|(_, l)| l.len() == 1 && l.uses().any(|u| u.edge().id() == edge.id()))?;
+            if j == 0 && other_loop.record().is_outer(g.surface()) != Some(false) {
+                return None;
+            }
             let (flat, round) = if face.id() == id { (i, j) } else { (j, i) };
             holes.push(Window {
                 plane: face.id(),
@@ -171,6 +175,7 @@ type Rim = (scx_brep::EdgeId, scx_brep::VertexId);
 fn ring(
     body: &Brep,
     draft: &mut scx_brep::Draft,
+    by_face: &mut BTreeMap<FaceId, Vec<scx_brep::LoopRecord>>,
     (flat, round): Pair,
     cx: &mut Cx<'_>,
     budget: &mut Budget,
@@ -276,12 +281,20 @@ fn ring(
             return Err(invalid());
         }
         let lp = loops.pop().ok_or_else(invalid)?;
-        if lp.is_outer(f.surface()) != Some(false) {
+        // The inverse chart preserves the chosen clockwise winding
+        // over a spherical cap clear of both poles. A full turn then
+        // lifts to a closed hole even when it straddles the seam.
+        let cap = f.id() == round
+            && cut.near.mm() == 0.
+            && c.radius().mm() > zone
+            && s.poles().iter().all(|pole| (q - pole.point).dot(n) > zone)
+            && matches!(lp.uses.as_slice(), [u] if matches!(&u.geom,
+                scx_brep::UseGeom::Pcurve { curve: scx_curve::Curve2::OnChart(path), .. }
+                if path.curve() == &cut.curve));
+        if !cap && lp.is_outer(f.surface()) != Some(false) {
             return Err(invalid());
         }
-        draft
-            .edit_face(f.id(), |rec| rec.loops.push(lp))
-            .ok_or_else(invalid)?;
+        by_face.entry(f.id()).or_default().push(lp);
         draft
             .derive(vertex, Origin::Face(f.id()))
             .map_err(|_| invalid())?;
@@ -361,21 +374,32 @@ pub(super) fn local(
     // retrimmed result is checked and returned.
     let pre = if let Some(holes) = closing(body, ids, request) {
         let mut draft = body.edit();
-        let mut retired = BTreeSet::new();
-        for w in holes {
+        let mut retired = BTreeMap::<FaceId, BTreeSet<usize>>::new();
+        for w in &holes {
             tick(cx, budget)?;
-            retired.insert((w.plane, w.flat));
-            retired.insert((w.other, w.round));
+            retired.entry(w.plane).or_default().insert(w.flat);
+            retired.entry(w.other).or_default().insert(w.round);
             old.insert((w.plane, w.other), (w.edge, w.vertex));
+        }
+        // Keep the enclosures of surviving loops and update fins once
+        // per face, even when many openings close in one move.
+        for (f, removed) in retired {
+            draft
+                .edit_face(f, |rec| {
+                    let mut i = 0;
+                    rec.loops.retain(|_| {
+                        let keep = !removed.contains(&i);
+                        i += 1;
+                        keep
+                    });
+                    (!rec.loops.is_empty()).then_some(())
+                })
+                .flatten()
+                .ok_or_else(invalid)?;
+        }
+        for w in holes {
             draft.remove_edge(w.edge).ok_or_else(invalid)?;
             draft.remove_vertex(w.vertex).ok_or_else(invalid)?;
-        }
-        for (f, i) in retired.into_iter().rev() {
-            let rec = draft.face_mut(f).ok_or_else(invalid)?;
-            if rec.loops.len() <= 1 {
-                return Err(invalid());
-            }
-            rec.loops.remove(i);
         }
         let (base, changes) = draft.finish(cx.doc).map_err(|_| invalid())?;
         Some(Done::<Moved>::new(base, changes, Report::empty(0)))
@@ -407,12 +431,18 @@ pub(super) fn local(
     }
     let mut draft = made.body.edit();
     let mut added = BTreeMap::new();
+    let mut by_face = BTreeMap::new();
     for pair in check {
-        if let Some(r) = ring(&made.body, &mut draft, pair, cx, budget)? {
+        if let Some(r) = ring(&made.body, &mut draft, &mut by_face, pair, cx, budget)? {
             added.insert(pair, r);
         }
     }
     if !added.is_empty() {
+        for (face, loops) in by_face {
+            draft
+                .edit_face(face, |rec| rec.loops.extend(loops))
+                .ok_or_else(invalid)?;
+        }
         let (out, changes) = draft.finish(cx.doc).map_err(|_| invalid())?;
         made = made.then(Done::new(out, changes, Report::empty(0)));
         // Preserve the selectable rim when a near window persists.
