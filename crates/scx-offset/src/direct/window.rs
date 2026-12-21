@@ -17,60 +17,112 @@ struct Window {
     plane: FaceId,
     other: FaceId,
     flat: usize,
-    round: usize,
-    edge: scx_brep::EdgeId,
-    vertex: scx_brep::VertexId,
+    rim: Mouth,
 }
 
-/// Retire the shared circle only if the two supports separate on
-/// the material side. One edit may change either support, or both.
+enum Mouth {
+    Inner(usize, Rim),
+    Cap(BTreeSet<scx_brep::EdgeId>),
+}
+
+/// A moving sphere with a single oblique rim needs that rim as a
+/// parallel so the local solver can bound the new loop.
+fn skew_cap(b: &Brep, sphere: scx_brep::Face<'_>, plane: FaceId) -> bool {
+    let Surface::Sphere(s) = sphere.surface() else {
+        return false;
+    };
+    let mut neighbours = sphere
+        .uses()
+        .flat_map(|u| u.edge().fins())
+        .map(|w| w.face)
+        .filter(|&f| f != plane && f != sphere.id());
+    let Some(wall) = neighbours.next() else {
+        return false;
+    };
+    let Some(Surface::Plane(p)) = b.face(wall).map(scx_brep::Face::surface) else {
+        return false;
+    };
+    neighbours.all(|f| f == wall)
+        && p.frame()
+            .z()
+            .as_vec()
+            .cross(s.frame().z().as_vec())
+            .length()
+            > f64::EPSILON.sqrt()
+}
+
+/// Return the corresponding hole index only for a free closed edge.
+/// A meridian attached to its vertex needs a new cap instead.
+fn inner(sphere: scx_brep::Face<'_>, edge: scx_brep::Edge<'_>) -> Option<usize> {
+    if edge.start().id() != edge.end().id() || edge.start().edges().any(|e| e.id() != edge.id()) {
+        return None;
+    }
+    sphere.loops().enumerate().position(|(j, l)| {
+        l.len() == 1
+            && l.uses().any(|u| u.edge().id() == edge.id())
+            && (j != 0 || l.record().is_outer(sphere.surface()) == Some(false))
+    })
+}
+
+/// Retrim on approach to, and departure from, material-side contact.
+/// A near window represents contact within tolerance. Reconstruct
+/// its intersection from the new supports when the gap changes.
 fn closing(b: &Brep, ids: &[FaceId], request: Request<'_>) -> Option<Vec<Window>> {
     let zone = b.resolution().zone().mm();
     let mut holes = Vec::new();
-    let mut done = BTreeSet::new();
     let mut lookup = None;
+    // A window can be part of the outer loop of a periodic face.
+    // Read its full circle on the plane, including arcs split by the seam.
+    let mut planes = BTreeSet::new();
     for &id in ids {
         let f = b.face(id)?;
-        if f.loops().len() < 2 || !matches!(f.surface(), Surface::Plane(_) | Surface::Sphere(_)) {
-            continue;
-        }
-        for (i, lp) in f.loops().enumerate() {
-            if lp.len() != 1 {
-                continue;
+        match f.surface() {
+            Surface::Plane(_) if f.loops().len() > 1 => {
+                planes.insert(id);
             }
-            let edge = lp.uses().next()?.edge();
-            if edge.fins().len() != 2
-                || edge.start().id() != edge.end().id()
-                || edge.start().edges().any(|e| e.id() != edge.id())
-                || !matches!(
-                    edge.shape(),
-                    EdgeShape::Curve {
-                        curve: scx_curve::Curve::Circle(_),
-                        ..
+            Surface::Sphere(_) => {
+                for u in f.uses() {
+                    for w in u.edge().fins().filter(|w| w.face != id) {
+                        if matches!(b.face(w.face)?.surface(), Surface::Plane(_)) {
+                            planes.insert(w.face);
+                        }
                     }
-                )
-            {
-                continue;
+                }
             }
+            _ => {}
+        }
+    }
+    for id in planes {
+        let face = b.face(id)?;
+        for (i, lp) in face.loops().enumerate().skip(1) {
+            let edge = lp.uses().next()?.edge();
             let Some(fin) = edge.fins().find(|u| u.face != id) else {
                 continue;
             };
-            let g = b.face(fin.face)?;
-            let (face, other, s) = match (f.surface(), g.surface()) {
-                (Surface::Plane(_), Surface::Sphere(s)) => (f, g, s),
-                (Surface::Sphere(s), Surface::Plane(_)) => (g, f, s),
-                _ => continue,
+            let other = b.face(fin.face)?;
+            let Surface::Sphere(s) = other.surface() else {
+                continue;
             };
-            if g.loops().len() < 2
-                || !done.insert(edge.id())
-                || other.shell(FaceSide::Front).region().is_solid() != (s.sense().sign() > 0.)
+            if other.shell(FaceSide::Front).region().is_solid() != (s.sense().sign() > 0.)
+                || !lp.uses().all(|u| {
+                    let e = u.edge();
+                    matches!(
+                        e.shape(),
+                        EdgeShape::Curve {
+                            curve: scx_curve::Curve::Circle(_),
+                            ..
+                        }
+                    ) && e.fins().len() == 2
+                        && e.fins().any(|x| x.face == other.id())
+                })
             {
                 continue;
             }
             let (p, n) = crate::thin::outward_plane(face)?;
             let centre = s.frame().origin();
             let radius = s.radius().mm();
-            if (p - centre).dot(n) <= zone {
+            let before = (p - centre).dot(n);
+            if before <= zone {
                 continue;
             }
             let (mut q, mut m, mut c, mut r) = (p, n, centre, radius);
@@ -80,6 +132,11 @@ fn closing(b: &Brep, ids: &[FaceId], request: Request<'_>) -> Option<Vec<Window>
                     .map(|(i, &id)| (id, i))
                     .collect::<BTreeMap<_, _>>()
             });
+            let plane_moves = picked.contains_key(&id);
+            let sphere_moves = picked.contains_key(&fin.face);
+            if !plane_moves && !sphere_moves {
+                continue;
+            }
             match request {
                 Request::Supports(with) => {
                     if let Some(&i) = picked.get(&face.id()) {
@@ -107,19 +164,19 @@ fn closing(b: &Brep, ids: &[FaceId], request: Request<'_>) -> Option<Vec<Window>
                     }
                 }
                 Request::Motion(Motion::Offset(d)) => {
-                    if picked.contains_key(&face.id()) {
+                    if plane_moves {
                         q = p + n * d.mm();
                     }
-                    if picked.contains_key(&other.id()) {
+                    if sphere_moves {
                         r -= d.mm();
                     }
                 }
                 Request::Motion(by) => {
-                    if picked.contains_key(&fin.face) {
+                    if plane_moves && sphere_moves {
                         continue;
                     }
                     let a = super::rigid(by)?;
-                    if face.id() == id {
+                    if plane_moves {
                         (q, m) = a.apply_line(p, n);
                     } else {
                         c = a.apply(centre);
@@ -131,30 +188,24 @@ fn closing(b: &Brep, ids: &[FaceId], request: Request<'_>) -> Option<Vec<Window>
                 || !r.is_finite()
                 || r <= zone
                 || m.dot(n) <= f64::EPSILON.sqrt()
-                || h < r - zone
+                || h <= zone
+                || (h < r - zone && before < radius - zone)
             {
                 continue;
             }
-            // A finished face lists its outer loop first if it has
-            // one. Only the first loop can need a separate area test.
-            if i == 0 && lp.record().is_outer(f.surface()) != Some(false) {
-                return None;
-            }
-            let (j, other_loop) = g
-                .loops()
-                .enumerate()
-                .find(|(_, l)| l.len() == 1 && l.uses().any(|u| u.edge().id() == edge.id()))?;
-            if j == 0 && other_loop.record().is_outer(g.surface()) != Some(false) {
-                return None;
-            }
-            let (flat, round) = if face.id() == id { (i, j) } else { (j, i) };
+            let rim = if lp.len() == 1
+                && let Some(j) = inner(other, edge)
+                && !(sphere_moves && skew_cap(b, other, id))
+            {
+                Mouth::Inner(j, (edge.id(), edge.start().id()))
+            } else {
+                Mouth::Cap(lp.uses().map(|u| u.edge().id()).collect())
+            };
             holes.push(Window {
-                plane: face.id(),
+                plane: id,
                 other: other.id(),
-                flat,
-                round,
-                edge: edge.id(),
-                vertex: edge.start().id(),
+                flat: i,
+                rim,
             });
         }
     }
@@ -375,11 +426,22 @@ pub(super) fn local(
     let pre = if let Some(holes) = closing(body, ids, request) {
         let mut draft = body.edit();
         let mut retired = BTreeMap::<FaceId, BTreeSet<usize>>::new();
+        let mut caps = BTreeMap::<FaceId, BTreeSet<scx_brep::EdgeId>>::new();
         for w in &holes {
             tick(cx, budget)?;
             retired.entry(w.plane).or_default().insert(w.flat);
-            retired.entry(w.other).or_default().insert(w.round);
-            old.insert((w.plane, w.other), (w.edge, w.vertex));
+            if let Mouth::Cap(edges) = &w.rim {
+                caps.entry(w.other).or_default().extend(edges);
+            }
+        }
+        for w in &holes {
+            if let Mouth::Inner(j, rim) = w.rim {
+                if let Some(edges) = caps.get_mut(&w.other) {
+                    edges.insert(rim.0);
+                } else {
+                    retired.entry(w.other).or_default().insert(j);
+                }
+            }
         }
         // Keep the enclosures of surviving loops and update fins once
         // per face, even when many openings close in one move.
@@ -398,8 +460,17 @@ pub(super) fn local(
                 .ok_or_else(invalid)?;
         }
         for w in holes {
-            draft.remove_edge(w.edge).ok_or_else(invalid)?;
-            draft.remove_vertex(w.vertex).ok_or_else(invalid)?;
+            if let Mouth::Inner(_, (edge, vertex)) = w.rim
+                && !caps.contains_key(&w.other)
+            {
+                draft.remove_edge(edge).ok_or_else(invalid)?;
+                draft.remove_vertex(vertex).ok_or_else(invalid)?;
+            }
+            old.insert((w.plane, w.other), w.rim);
+        }
+        for (id, removed) in caps {
+            scx_local::restore_sphere_cap(body, &mut draft, id, &removed, cx)
+                .ok_or_else(invalid)?;
         }
         let (base, changes) = draft.finish(cx.doc).map_err(|_| invalid())?;
         Some(Done::<Moved>::new(base, changes, Report::empty(0)))
@@ -447,17 +518,30 @@ pub(super) fn local(
         made = made.then(Done::new(out, changes, Report::empty(0)));
         // Preserve the selectable rim when a near window persists.
         for (key, (e, v)) in added {
-            if let Some(&(oe, ov)) = old.get(&key) {
+            if let Some(rim) = old.get(&key) {
+                let (from_edges, from_vertices) = match rim {
+                    Mouth::Inner(_, (oe, ov)) => {
+                        (vec![Origin::Edge(*oe)], vec![Origin::Vertex(*ov)])
+                    }
+                    Mouth::Cap(arcs) => {
+                        let mut vertices = Vec::new();
+                        for &arc in arcs {
+                            let edge = body.edge(arc).ok_or_else(invalid)?;
+                            vertices.extend(edge.geometry().ends.map(Origin::Vertex));
+                        }
+                        (arcs.iter().copied().map(Origin::Edge).collect(), vertices)
+                    }
+                };
                 let edges = &mut made.changes.edges.created;
                 let i = edges
                     .binary_search_by_key(&e, |x| x.0)
                     .map_err(|_| invalid())?;
-                edges.get_mut(i).ok_or_else(invalid)?.1 = Origins::new(vec![Origin::Edge(oe)]);
+                edges.get_mut(i).ok_or_else(invalid)?.1 = Origins::new(from_edges);
                 let vertices = &mut made.changes.vertices.created;
                 let i = vertices
                     .binary_search_by_key(&v, |x| x.0)
                     .map_err(|_| invalid())?;
-                vertices.get_mut(i).ok_or_else(invalid)?.1 = Origins::new(vec![Origin::Vertex(ov)]);
+                vertices.get_mut(i).ok_or_else(invalid)?.1 = Origins::new(from_vertices);
             }
         }
     }

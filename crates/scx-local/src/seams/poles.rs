@@ -200,6 +200,71 @@ fn frame_of(p: &Plane) -> (Point3, Vec3) {
     (p.frame().origin(), p.frame().z().as_vec())
 }
 
+/// Restore a spherical cap after circular cuts have been removed from adjacent faces.
+/// The surviving arcs must chain round one circle. Retire the omitted edges, old
+/// meridians and poles with their loose vertices. Rebuild just the cap on its new axis.
+/// The caller has already removed the opposite uses of the omitted edges from the
+/// draft and must discard the draft on failure.
+pub fn restore_sphere_cap(
+    body: &Brep,
+    draft: &mut scx_brep::Draft,
+    face: FaceId,
+    removed: &BTreeSet<scx_brep::EdgeId>,
+    cx: &Cx<'_>,
+) -> Option<()> {
+    let zone = cx.doc.resolution().zone().mm();
+    let mut cap = Cap::remaining(body, body.face(face)?, zone, removed)?;
+    if removed.is_empty() || !removed.is_subset(&cap.gone) || !cap.poles_clear(body, zone)? {
+        return None;
+    }
+    for &id in removed {
+        if draft.edge(id)?.fins().any(|f| f.face != face) {
+            return None;
+        }
+    }
+    for &v in &cap.loose {
+        if body.vertex(v)?.edges().any(|e| !cap.gone.contains(&e.id())) {
+            return None;
+        }
+    }
+    // A cut may reopen on the next edit. Choose an existing rim
+    // vertex clear of the missing arcs when possible. A one-edge
+    // circular rim can also be started at a new longitude.
+    let origin = cap.sphere.frame().origin();
+    let mut hull = scx_brep::seam::Hull::new();
+    let d = cap.seam_end.1 - origin;
+    let frame = Frame::new(origin, cap.axis, d - cap.axis * d.dot(cap.axis))?;
+    for &id in removed {
+        let EdgeShape::Curve { curve, interval } = body.edge(id)?.shape() else {
+            return None;
+        };
+        hull.add_curve(&frame, curve, *interval, zone);
+    }
+    let turn = hull.holds(0.);
+    if turn && cap.rim.len() > 1 {
+        for (i, u) in cap.rim.iter().enumerate().skip(1) {
+            let [a, b] = body.edge(u.edge)?.geometry().ends;
+            let v = if u.sense == Sense::Forward { a } else { b };
+            let p = body.vertex(v)?.point();
+            let d = p - origin;
+            let t = scx_num::fmath::atan2(d.dot(frame.y().as_vec()), d.dot(frame.x().as_vec()));
+            if !hull.holds(t / core::f64::consts::TAU) {
+                cap.seam_end = (v, p);
+                cap.rim.rotate_left(i);
+                break;
+            }
+        }
+    }
+    cap.place(draft, face, cx)?;
+    if turn
+        && cap.rim.len() == 1
+        && let Ok(room) = scx_brep::seam::place(&hull, face)
+    {
+        scx_brep::seam::turn_seam(draft, face, &room, cx.doc).ok()?;
+    }
+    Some(())
+}
+
 /// A cap read off its face: the sphere, the rim's uses in loop order, the edges that go, the
 /// new placement's axis and the rim vertex the new seam ends at.
 struct Cap {
@@ -286,6 +351,15 @@ impl Cap {
     /// edge of its loops but its seam and its poles' collapsed edges lies on one circle, and
     /// those edges chain end to start round one loop. `None` for any other face.
     fn rims(body: &Brep, face: Face<'_>, zone: f64) -> Option<Self> {
+        Self::remaining(body, face, zone, &BTreeSet::new())
+    }
+
+    fn remaining(
+        body: &Brep,
+        face: Face<'_>,
+        zone: f64,
+        removed: &BTreeSet<scx_brep::EdgeId>,
+    ) -> Option<Self> {
         let Surface::Sphere(sphere) = face.surface() else {
             return None;
         };
@@ -304,6 +378,9 @@ impl Cap {
                     }
                     // the old seam: both its fins on this face
                     EdgeShape::Curve { .. } if edge.fins().all(|f| f.face == face.id()) => {
+                        gone.insert(u.edge);
+                    }
+                    EdgeShape::Curve { .. } if removed.contains(&u.edge) => {
                         gone.insert(u.edge);
                     }
                     EdgeShape::Curve { .. } => here.push(u.clone()),

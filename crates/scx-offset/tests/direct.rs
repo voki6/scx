@@ -1043,6 +1043,82 @@ fn several_windows_of_the_same_face_keep_their_winding_on_return() {
     }
 }
 
+#[test]
+fn the_same_window_crosses_a_seam_or_a_pole_and_returns() {
+    let doc = Document::default();
+    let mut pc = PlainCx::new();
+    let cx = &mut pc.cx(&doc);
+    let block = scx_make::block(&frame(-20., -10., -10.), [mm(40.), mm(20.), mm(20.)], cx)
+        .unwrap()
+        .body;
+    let gap = 0.12;
+    let cap = std::f64::consts::PI * gap * gap * (5. - gap / 3.);
+    // The point set is identical. The window crosses a meridian,
+    // contains a pole, or sits beside an oblique rim.
+    for (z, x) in [
+        (Vec3::Z, Vec3::Y),
+        (Vec3::Y, Vec3::Z),
+        (Vec3::new(0.2, 0.75, 0.45), Vec3::X),
+    ] {
+        let tf = Frame::new(Point3::new(-8., 5. + gap, 8.), z, x).unwrap();
+        let ball = scx_make::sphere(&tf, mm(5.), cx).unwrap().body;
+        let stock = scx_boolean::boolean(&block, &ball, scx_boolean::BooleanOp::Subtract, cx)
+            .unwrap()
+            .body;
+        let v = valid(&stock, cx);
+        let id = side_at(&stock, Vec3::Y);
+        let back = side_at(&stock, -Vec3::Y);
+        for both in [false, true] {
+            let mut input = stock.clone();
+            for (step, at) in [(gap, gap), (0.13, 0.25), (-0.13, gap), (-gap, 0.)] {
+                let out = if both {
+                    direct::move_faces(&input, &[id, back], Motion::Translate(Vec3::Y * step), cx)
+                } else {
+                    direct::move_faces(&input, &[id], Motion::Offset(mm(step)), cx)
+                }
+                .unwrap();
+                no_tool(&out.changes);
+                for f in stock.faces() {
+                    assert_eq!(out.changes.faces.kept(f.id()), vec![f.id()]);
+                }
+                if step == gap {
+                    // The split arcs now name one selectable ring.
+                    for u in input.face(id).unwrap().loops().nth(1).unwrap().uses() {
+                        assert_eq!(out.changes.edges.kept(u.edge().id()).len(), 1);
+                        assert_eq!(out.changes.vertices.kept(u.edge().start().id()).len(), 1);
+                    }
+                }
+                input = out.body;
+                let added = if both { 0. } else { 800. * at };
+                let missing = if at > 0. { cap } else { 0. };
+                assert!((valid(&input, cx) - v - added + missing).abs() < 1e-6);
+                assert_eq!(
+                    input.face(id).unwrap().loops().len(),
+                    if at > gap { 1 } else { 2 }
+                );
+            }
+        }
+        let mut input = stock;
+        let sphere = input
+            .faces()
+            .find(|f| matches!(f.surface(), Surface::Sphere(_)))
+            .unwrap()
+            .id();
+        for step in [0.25, -0.25] {
+            let out = direct::move_faces(&input, &[sphere], Motion::Offset(mm(step)), cx).unwrap();
+            assert_eq!(out.changes.faces.kept(sphere), vec![sphere]);
+            input = out.body;
+            let cavity = |r: f64| std::f64::consts::PI * (r + 2.) * (r + 2.) * (r - (r + 2.) / 3.);
+            let gain = if step > 0. {
+                cavity(5.) - cavity(4.75) - cap
+            } else {
+                0.
+            };
+            assert!((valid(&input, cx) - v - gain).abs() < 1e-6);
+        }
+    }
+}
+
 fn window_stock(cx: &mut Cx<'_>, y: f64) -> Brep {
     let stock = recess_block(cx);
     let ball = scx_make::sphere(&frame(6., y, 8.), mm(7.), cx)

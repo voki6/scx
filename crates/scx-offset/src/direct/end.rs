@@ -205,7 +205,7 @@ pub(super) fn recess(
     };
     let mut budget = cx.budget();
     if let Cut::Windows(count) = cut {
-        // Only new inner loops meet the cut. Keep all other faces in
+        // Only isolated inner loops meet the cut. Keep all other faces in
         // place. A split or a chart seam can still need a full section.
         match super::window::local(b, &[id], request, cx, &mut budget) {
             Ok(made)
@@ -348,7 +348,30 @@ fn crosses(
             pockets.insert(f.id());
         }
     }
-    let mut isolated = pockets.is_empty() && face.loops().len() == 1;
+    // A tolerance-level mouth left at first contact can open again
+    // without replacing the plane. Every old inner loop must be a
+    // window onto a distinct sphere, away from its equator.
+    let mut near = BTreeSet::new();
+    let mut isolated = pockets.len() + 1 == face.loops().len()
+        && face.loops().skip(1).all(|lp| {
+            let mut walls = lp
+                .uses()
+                .flat_map(|u| u.edge().fins())
+                .map(|f| f.face)
+                .filter(|&f| f != face.id());
+            let Some(id) = walls.next() else {
+                return false;
+            };
+            let Some(Surface::Sphere(s)) = b.face(id).map(scx_brep::Face::surface) else {
+                return false;
+            };
+            let h = (p - s.frame().origin()).dot(n);
+            pockets.contains(&id)
+                && near.insert(id)
+                && walls.all(|f| f == id)
+                && h >= s.radius().mm() - zone
+                && h + d > zone
+        });
     // A round cavity can first meet the plane in its interior, with no
     // old rim to follow. Test the support point on the *trimmed* sphere
     // and its projection on the selected face, not just their boxes.
@@ -397,7 +420,11 @@ fn crosses(
                 // Seams and collapsed poles are internal to the spherical
                 // chart. Only a rim shared with another face can end
                 // this window on an existing boundary.
-                if isolated && u.edge().fins().any(|fin| fin.face != f.id()) {
+                if isolated
+                    && u.edge()
+                        .fins()
+                        .any(|fin| fin.face != f.id() && fin.face != face.id())
+                {
                     isolated = edge_height(u.edge(), p, n).is_some_and(|h| h < d - zone);
                 }
                 if u.edge()

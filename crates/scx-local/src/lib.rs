@@ -124,6 +124,6 @@ pub use replace::{
     Fit, Offsetting, ReplaceRefusal, ReplaceUnsupported, Replaced, replace_faces,
     replace_faces_crossing, replace_faces_given, replace_faces_opened, touching_loops_hold,
 };
-pub use seams::poles::poles_off_rims;
+pub use seams::poles::{poles_off_rims, restore_sphere_cap};
 pub use subdivide::{KnotLines, SubdivideError, SubdivideRefusal, Subdivided, subdivide_face};
 pub use untrim::{Holes, LoopId, Untrim, Untrimmed, untrim};
