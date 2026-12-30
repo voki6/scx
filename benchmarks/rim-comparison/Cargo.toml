@@ -1,0 +1,27 @@
+[package]
+name = "rim-comparison"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = ["prepared"]
+prepared = []
+
+[profile.release]
+lto = false
+codegen-units = 32
+
+[dependencies]
+scx-algo = { path = "../../crates/scx-algo" }
+scx-blend = { path = "../../crates/scx-blend" }
+scx-brep = { path = "../../crates/scx-brep" }
+scx-curve = { path = "../../crates/scx-curve" }
+scx-num = { path = "../../crates/scx-num" }
+scx-nurbs = { path = "../../crates/scx-nurbs" }
+scx-nurbs-surface = { path = "../../crates/scx-nurbs-surface" }
+scx-surface = { path = "../../crates/scx-surface" }
+scx-record = { path = "../../crates/scx-record" }
+scx-check = { path = "../../crates/scx-check" }
