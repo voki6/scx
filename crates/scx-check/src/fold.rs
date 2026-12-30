@@ -13,7 +13,9 @@
 //! listed as owed, unasked, as one whose search is left open is.
 //!
 //! **The test**, for a net within a slab thinner than the body's zone, is
-//! [`NurbsSurface::planar_fold`], and for any other [`NurbsSurface::curved_fold`]: one disc wider
+//! [`NurbsSurface::planar_fold`]. On a nonplanar net, [`separated`] first tries
+//! sufficient bounds for ruling out the same local fold. Otherwise ask
+//! [`NurbsSurface::curved_fold`] for one disc wider
 //! than the zone proved covered by two sheets of opposite orientation, joined inside the trims.
 //! A curved face is clean where the search of its folds ended with none: that is no proof of
 //! none, and two parts of a face that cross each other are not looked for. A fold that turns back by less is no fold here, as
@@ -30,6 +32,10 @@
 //!
 //! [`NurbsSurface::curved_fold`]: scx_nurbs_surface::NurbsSurface::curved_fold
 //! [`NurbsSurface::planar_fold`]: scx_nurbs_surface::NurbsSurface::planar_fold
+
+mod patches;
+mod sweep;
+pub(crate) use patches::boundary as boundary_normals;
 
 use scx_brep::{Brep, Entity, Face, FaceId, UvSide};
 use scx_num::budget::{Budget, Exhausted, Stop};
@@ -88,14 +94,21 @@ pub(crate) fn run(
             Some(UvSide::Outside) => TrimSide::Outside,
             Some(UvSide::Near) | None => TrimSide::Near,
         };
-        let face = face.id();
+
         let found = match net.planar_fold(zone, &mut side, stop, budget) {
-            Ok(PlanarFold::NotPlanar) => net.curved_fold(zone, &mut side, stop, budget),
+            Ok(PlanarFold::NotPlanar) => {
+                if separated(face, net, zone, budget, stop)? {
+                    Ok(CurvedFold::NotFound)
+                } else {
+                    net.curved_fold(zone, &mut side, stop, budget)
+                }
+            }
             Ok(PlanarFold::Unfolded) => Ok(CurvedFold::NotFound),
             Ok(PlanarFold::Folds(at)) => Ok(CurvedFold::Folds(at)),
             Ok(PlanarFold::Undecided) => Ok(CurvedFold::Undecided),
             Err(e) => Err(e),
         };
+        let face = face.id();
         match found {
             Ok(CurvedFold::NotAsked | CurvedFold::NotFound) => {}
             Ok(CurvedFold::Folds(at)) => out.list.push(Finding::FaceFolds { face, at }),
@@ -112,4 +125,30 @@ pub(crate) fn run(
         }
     }
     Ok(out)
+}
+
+/// A sufficient normal bound on the current trim or the whole support.
+/// Keep the established trimmed search for any inconclusive probe. Use
+/// a private allowance to leave room for that search even when an
+/// attempted batch would overdraw the proof's allowance.
+fn separated(
+    face: Face<'_>,
+    net: &scx_nurbs_surface::NurbsSurface<3>,
+    zone: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<bool, CheckError> {
+    const WORK: u64 = 1 << 16;
+    if budget.remaining() < 2 * WORK {
+        return Ok(false);
+    }
+    let mut probe = Budget::new(WORK);
+    let pass = patches::candidate(face)
+        .and_then(|c| c.certified(zone, &mut probe, stop))
+        .or_else(|| patches::narrow(net, zone, &mut probe, stop))
+        .or_else(|| sweep::prove(net, &mut probe, stop))
+        .or_else(|| sweep::refine(net, &mut probe, stop, zone));
+    budget.record(probe.used().min(WORK));
+    stop.check().map_err(|_| CheckError::Cancelled)?;
+    Ok(pass.is_some() && probe.used() <= WORK)
 }

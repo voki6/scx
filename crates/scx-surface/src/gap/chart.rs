@@ -101,7 +101,7 @@ fn spans_meeting(
 fn bound_spans(
     on: &OnOwnChart<'_>,
     (lo, hi): (f64, f64),
-    target: f64,
+    target: Option<f64>,
     mut step: impl FnMut() -> Option<()>,
 ) -> Option<SelfGap> {
     let (knots, p) = (on.c.knots(), on.c.degree());
@@ -114,7 +114,14 @@ fn bound_spans(
         spans += 1;
         let bez = bezier(knots, &on.pts, p, k, (a, b))?;
         scale = on.scale(scale, &bez);
-        upper = upper.max(on.ctx.piece(&bez, target, DEPTH)?);
+        // The placed-chart pass has no requested target. A span whose
+        // upper bound is already covered by an earlier *upper* cannot
+        // affect the maximum, even if it is tightened further.
+        let piece = match target {
+            Some(want) => on.ctx.piece(&bez, want, DEPTH)?,
+            None => on.ctx.envelope(&bez, upper, DEPTH)?,
+        };
+        upper = upper.max(piece);
     }
     let upper = round_up(upper + AXES * on.pad(scale));
     // a range that meets no span in more than an end (a parameter at a knot) is not bounded here
@@ -350,7 +357,7 @@ impl OnOwnChart<'_> {
     /// `sup |S(p(t)) - C(t)|` over `[lo, hi]`, each span halved while its bound is above `target`,
     /// [`DEPTH`] times at most. `None` where a value is not finite, or `stop` is set.
     pub(super) fn bound(&self, range: (f64, f64), target: f64, stop: &Stop) -> Option<SelfGap> {
-        bound_spans(self, range, target, || stop.check().ok())
+        bound_spans(self, range, Some(target), || stop.check().ok())
     }
 
     /// [`OnOwnChart::bound`]'s spans searched to `aim` (row PF3790): the gap is bounded over
@@ -559,6 +566,25 @@ struct Ctx {
 }
 
 impl Ctx {
+    /// Refine only parts that can raise the envelope so far. The other
+    /// spans never lose their own bounds. The two child pieces together
+    /// cover the parent, so retain its bound if subdivision cannot help.
+    fn envelope(&self, bez: &[[Ivl; 4]], floor: f64, depth: u32) -> Option<f64> {
+        let g = self.bound(bez)?;
+        if g <= floor || depth == 0 {
+            return Some(g);
+        }
+        let (l, r) = halves(bez);
+        let Some(left) = self.envelope(&l, floor, depth - 1) else {
+            return Some(g);
+        };
+        if left >= g {
+            return Some(g);
+        }
+        let right = self.envelope(&r, floor.max(left), depth - 1).unwrap_or(g);
+        Some(g.min(left.max(right)))
+    }
+
     /// The bound over one Bézier piece, halved while above `target` and `depth` allows.
     fn piece(&self, bez: &[[Ivl; 4]], target: f64, depth: u32) -> Option<f64> {
         let g = self.bound(bez)?;
@@ -831,14 +857,14 @@ fn dot(a: [Ivl; 3], b: [Ivl; 3]) -> Ivl {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-/// A curve can move with its cylinder while its pcurve stays in the original
+/// A curve can move with its support while its pcurve stays in the original
 /// chart. Write `A = B_new B_old^-1`, with each B the frame's signed columns.
-/// At any common parameter (u,v) the two cylinders have the same local
+/// At any common parameter (u,v) the two placements have the same local
 /// coordinates, including the same angular period. Thus their points relative
 /// to their origins are related by A. Bound the new gap by the old chart
 /// gap times ||A||, plus the error of this map on the two space curves.
 /// No incidence or rigid motion is inferred from sampled points.
-pub(super) fn placed_cylinder(
+pub(super) fn placed_chart(
     surface: &Surface,
     pc: &Curve2,
     edge: &Curve,
@@ -849,19 +875,30 @@ pub(super) fn placed_cylinder(
 ) -> Option<f64> {
     use scx_num::frame::Frame;
     use scx_num::vector3d::{Point3, Vec3};
-    let (Surface::Cylinder(c), Curve2::OnChart(on), Curve::Nurbs(to)) = (surface, pc, edge) else {
+    let (Curve2::OnChart(on), Curve::Nurbs(to)) = (pc, edge) else {
         return None;
     };
     let old = on.chart();
-    let ChartKind::Cylinder { radius } = old.kind() else {
+    let chart = surface.chart()?;
+    if old.kind() != chart.kind() || old == &chart {
         return None;
+    }
+    // A chart need not contain every size of its surface. Always use
+    // the destination sizes in both frames. A mismatch to the source
+    // geometry must then pass the same original-chart gap proof.
+    let (frame, sense) = (*old.frame(), old.sense());
+    let source = match surface {
+        Surface::Plane(_) => Surface::Plane(crate::Plane::new(frame)),
+        Surface::Cylinder(c) => Surface::Cylinder(c.placed(frame, sense)),
+        Surface::Cone(c) => Surface::Cone(c.placed(frame, sense)),
+        Surface::Sphere(c) => Surface::Sphere(c.placed(frame, sense)),
+        Surface::Torus(c) => Surface::Torus(c.placed(frame, sense)),
+        _ => return None,
     };
     let Curve::Nurbs(from) = on.curve() else {
         return None;
     };
     if on.shift() != ParamShift::NONE
-        || c.radius() != radius
-        || (c.frame() == old.frame() && c.sense() == old.sense())
         || from.degree() != to.degree()
         || from.points().len() != to.points().len()
     {
@@ -870,12 +907,16 @@ pub(super) fn placed_cylinder(
     stop.check().ok()?;
     // Allow one unit per control for the comparison, plus one per
     // span for the original chart proof. A failed scan still pays.
+    // This is intentional even if the remaining field search would
+    // have fit by itself. Each span costs one bounded Bernstein tree
+    // (at most 15 enclosures at depth three), independent of the aim.
+    // A caller with only the old search budget can get Exhausted.
     let controls = u64::try_from(from.points().len()).ok()?;
     if controls.checked_add(spans)? > budget.remaining() {
         return None;
     }
     budget.charge(controls).ok()?;
-    if from.knots() != to.knots() || from.weights() != to.weights() {
+    if from.knot_vector() != to.knot_vector() || from.weights() != to.weights() {
         return None;
     }
     let columns = |f: &Frame, sign: f64| {
@@ -887,7 +928,7 @@ pub(super) fn placed_cylinder(
     if !det.is_finite() || (det.lo <= 0. && det.hi >= 0.) {
         return None;
     }
-    let [x, y, z] = columns(c.frame(), c.sense().sign());
+    let [x, y, z] = columns(chart.frame(), chart.sense().sign());
     let apply = |r: Vec3<Ivl>| (x * a.dot(r) + y * b.dot(r) + z * d.dot(r)) * (Ivl::from(1.) / det);
     // ||A||^2 is at most the maximum absolute row sum of A^T A.
     let basis = [Vec3::X, Vec3::Y, Vec3::Z].map(|v| apply(v.map(Ivl::from)));
@@ -904,7 +945,7 @@ pub(super) fn placed_cylinder(
         norm = norm.max(row.sqrt().hi);
     }
     let origin = |f: &Frame| (f.origin() - Point3::ORIGIN).map(Ivl::from);
-    let (p, q) = (origin(old.frame()), origin(c.frame()));
+    let (p, q) = (origin(old.frame()), origin(chart.frame()));
     // Equal knots, degree and positive weights make the residual a
     // convex combination of control residuals. Use the actual stored
     // homogeneous coordinates for rational curves.
@@ -927,12 +968,10 @@ pub(super) fn placed_cylinder(
         }
         err = err.max(delta.hi);
     }
-    let source = Surface::Cylinder(c.placed(*old.frame(), old.sense()));
     let own = OnOwnChart::of(&source, pc, on.curve(), range, || stop.check()).ok()??;
-    // Use the original Bernstein pieces without refinement. An aim
-    // tests only the final bracket, so a tighter and a wider aim pay
-    // the same for this pass even on the way to the field search.
-    let gap = bound_spans(&own, range, f64::INFINITY, || {
+    // One fixed-depth Bernstein enclosure per span. Neither its
+    // subdivisions nor the budget charged depend on the caller's aim.
+    let gap = bound_spans(&own, range, None, || {
         stop.check().ok()?;
         budget.charge(1).ok()
     })?;

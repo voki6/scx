@@ -1,5 +1,5 @@
 // Written for solidcorex. Apache-2.0.
-//! Faces that cross, on NURBS faces (research 74 §3.3, CF4). Each body is a testkit body
+//! Faces that cross, on NURBS faces (research 74 §3.3, CF4). The analytic examples use a testkit body
 //! with every face rewritten as the NURBS image of its surface over the face's uv box (the
 //! same uv, so the pcurves still hold), optionally degree-elevated, so the pair goes to the
 //! general intersector while the truths stay the analytic body's: the poking cavity's
@@ -617,4 +617,153 @@ fn a_thickened_loft_sheet_leaves_only_its_unlinked_crease() {
         "{:?}",
         f.undecided
     );
+}
+
+/// Extrude y=x²/8 and y=x²/8 + a+bx+cx²+hx³ along z over the unit square.
+/// Only the common origin, when requested, uses the same topological vertex.
+/// The ruling at x=0 then has two distinct edges.
+fn swept_crossings(delta: [f64; 4], record: Option<f64>) -> Findings {
+    use scx_brep::{
+        Draft, EdgeGeom, EdgeUse, FaceRecord, LoopRecord, RegionId, ShellRecord, UseGeom,
+        VertexRecord,
+    };
+    use scx_curve::{Curve, Curve2, Line, Line2};
+    use scx_num::{
+        extent1d::Extent1d,
+        frame::Sense,
+        vector2d::{Point2, Vec2},
+    };
+    use scx_nurbs::{KnotVector, NurbsCurve};
+    use scx_nurbs_surface::{Net, NurbsSurface};
+    let mut d = Draft::new();
+    let doc = Document::default();
+    let shell = d.add_shell(ShellRecord::new(RegionId::OUTSIDE)).unwrap();
+    let interval = Extent1d::new(0., 1.).unwrap();
+    let u = KnotVector::new(3, vec![0., 0., 0., 0., 1., 1., 1., 1.]).unwrap();
+    let v = KnotVector::new(1, vec![0., 0., 1., 1.]).unwrap();
+    let mut shared = None;
+    for (i, [a, b, c, h]) in [[0.; 4], delta].into_iter().enumerate() {
+        let shell = if record.is_none() && i != 0 {
+            d.add_shell(ShellRecord::new(RegionId::OUTSIDE)).unwrap()
+        } else {
+            shell
+        };
+        let c = c + 0.125;
+        let profile = [a, a + b / 3., a + 2. * b / 3. + c / 3., a + b + c + h];
+        let pt = |i: usize, z: f64| [i as f64 / 3., profile[i], z];
+        let point = |i, z| {
+            let [x, y, z] = pt(i, z);
+            Point3::new(x, y, z)
+        };
+        let ctrl = (0..4).flat_map(|i| [pt(i, 0.), pt(i, 1.)]).collect();
+        let net = Net::new(4, 2, ctrl).unwrap();
+        let wall = Surface::Nurbs(Arc::new(
+            NurbsSurface::new(u.clone(), v.clone(), net, None).unwrap(),
+        ));
+        let start = match shared {
+            Some(id) => id,
+            None => {
+                let id = d.add_vertex(VertexRecord::new(point(0, 0.))).unwrap();
+                if let Some(mm) = record {
+                    d.vertex_mut(id).unwrap().accuracy = recorded(mm);
+                    shared = Some(id);
+                }
+                id
+            }
+        };
+        let [p, q, r] = [point(3, 0.), point(3, 1.), point(0, 1.)]
+            .map(|p| d.add_vertex(VertexRecord::new(p)).unwrap());
+        let mut side = |curve, ends, sense, x, y, dx, dy| {
+            let edge = d
+                .add_edge(EdgeGeom::new(EdgeShape::Curve { curve, interval }, ends))
+                .unwrap();
+            let pc = Curve2::Line(Line2::new(Point2::new(x, y), Vec2::new(dx, dy)).unwrap());
+            EdgeUse::new(
+                edge,
+                sense,
+                UseGeom::Pcurve {
+                    curve: pc,
+                    interval,
+                },
+            )
+        };
+        let rail = |z| {
+            Curve::Nurbs(Arc::new(
+                NurbsCurve::new(u.clone(), (0..4).map(|i| pt(i, z)).collect(), None).unwrap(),
+            ))
+        };
+        let line = |i| Curve::Line(Line::new(point(i, 0.), point(i, 1.) - point(i, 0.)).unwrap());
+        let contour = vec![
+            side(rail(0.), [start, p], Sense::Forward, 0., 0., 1., 0.),
+            side(line(3), [p, q], Sense::Forward, 1., 0., 0., 1.),
+            side(rail(1.), [r, q], Sense::Reversed, 0., 1., 1., 0.),
+            side(line(0), [start, r], Sense::Reversed, 0., 0., 0., 1.),
+        ];
+        d.add_face(FaceRecord::new(
+            wall,
+            [shell, shell],
+            vec![LoopRecord::new(contour)],
+        ))
+        .unwrap();
+    }
+    let body = finish(d);
+    let mut plain = scx_brep::op::PlainCx::new();
+    scx_check::faces_cross(&body, &mut plain.cx(&doc)).unwrap()
+}
+
+/// Two shallow roots at x=0.1 and 0.13 are classified as tangencies.
+/// The third root of 0.1(x-0.1)(x-0.13)(x-0.83) cuts across both interiors.
+#[test]
+fn an_unresolved_ruling_does_not_hide_a_transverse_crossing() {
+    let out = swept_crossings([-0.001079, 0.02039, -0.106, 0.1], None);
+    assert!(
+        out.undecided.iter().any(|u| matches!(
+            u,
+            Undecided::FacesCross {
+                why: scx_check::Why::Enclosure,
+                ..
+            }
+        )),
+        "{:?}",
+        out.undecided
+    );
+    assert!(
+        matches!(crosses(&out).as_slice(), [Finding::FacesCross{witness,..}] if (witness.x-0.83).abs()<1e-10),
+        "{:?}",
+        out.list
+    );
+}
+
+/// At x=0.1 a vertex record of 1.1 contains the whole unit ruling.
+/// A record of 0.65 covers only its middle and lower end. A witness
+/// above the ball still counts. The weaker tilt leaves that root open.
+#[test]
+fn a_shared_vertex_holds_only_its_part_of_a_shallow_ruling() {
+    for k in [0.02, 0.1] {
+        let run = |r| swept_crossings([0., -0.1 * k, k, 0.], Some(r));
+        let held = run(1.1);
+        assert!(
+            crosses(&held).is_empty() && held.undecided.is_empty(),
+            "{:?} {:?}",
+            held.list,
+            held.undecided
+        );
+        let partial = run(0.65);
+        if k < 0.1 {
+            assert!(crosses(&partial).is_empty());
+            assert!(partial.undecided.iter().any(|u| matches!(
+                u,
+                Undecided::FacesCross {
+                    why: scx_check::Why::Enclosure,
+                    ..
+                }
+            )));
+        } else {
+            assert!(
+                matches!(crosses(&partial).as_slice(), [Finding::FacesCross{witness,..}] if (witness.x-0.1).abs()<1e-10 && witness.to_vec().length()>0.65),
+                "{:?}",
+                partial.list
+            );
+        }
+    }
 }

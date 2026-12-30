@@ -3319,6 +3319,203 @@ mod self_chart {
     }
 
     #[test]
+    fn a_moved_chart_can_bound_a_radial_peak_inside_one_span() {
+        let start = Frame::WORLD;
+        let original = cylinder(start, 2.);
+        let span = over(0., 1.);
+        // At t=1/2 the cubic's radial error is exactly 3d/4. The
+        // unsplit Bernstein envelope of rho^2 overestimates this.
+        let d = 0.0002;
+        let line = [
+            (2., 0., 0.),
+            (2. + d, 0., 0.3),
+            (2. + d, 0., 0.7),
+            (2., 0., 1.),
+        ];
+        let curve = cubic(&start, &line);
+        let pc = Curve2::OnChart(Arc::new(
+            OnChart::new(
+                curve.clone(),
+                original.chart().unwrap(),
+                span,
+                [Point2::new(0., 0.), Point2::new(0., 1.)],
+            )
+            .unwrap(),
+        ));
+        let coarse = self_gap(&original, &pc, &curve, (0., 1.), f64::INFINITY).unwrap();
+        assert!(coarse.upper > d * 0.76);
+        for end in [
+            tilted(),
+            frame_at(Point3::new(5e5, -8e5, 1e6), Vec3::Z, Vec3::X),
+        ] {
+            let surface = cylinder(end, 2.);
+            let moved = cubic(&end, &line);
+            let mut last = None;
+            for k in [0.76, 1., 2.] {
+                let mut work = Budget::new(5);
+                let b = pcurve_edge_gap(
+                    &surface,
+                    &pc,
+                    &moved,
+                    &span,
+                    Aim::Width(k * d),
+                    &mut work,
+                    &Stop::new(),
+                )
+                .unwrap();
+                assert!(
+                    b.upper() >= 0.75 * d - 1e-9 && b.upper() < 0.76 * d,
+                    "{b:?}"
+                );
+                assert_eq!(work.used(), 5);
+                if let Some(prev) = last {
+                    assert_eq!(b.upper().to_bits(), prev);
+                }
+                last = Some(b.upper().to_bits());
+            }
+            let mut short = Budget::new(5);
+            let found = pcurve_edge_gap(
+                &surface,
+                &pc,
+                &moved,
+                &span,
+                Aim::Width(0.7 * d),
+                &mut short,
+                &Stop::new(),
+            );
+            assert!(found.is_err(), "{found:?}");
+            let mut bad = line;
+            bad[1].1 = 0.01;
+            let loose = cubic(&end, &bad);
+            let check = pcurve_edge_gap(
+                &surface,
+                &pc,
+                &loose,
+                &span,
+                Aim::near(0.001),
+                &mut Budget::new(20000),
+                &Stop::new(),
+            )
+            .unwrap();
+            assert!(check.lower() > 0.001, "{check:?}");
+        }
+    }
+
+    #[test]
+    fn on_chart_moves_in_all_analytic_frames_but_rejects_an_interior_shift() {
+        let frame = Frame::WORLD;
+        let dest = tilted();
+        let span = over(0., 1.);
+        // A rational quarter circle at z=0 sits on every source carrier.
+        let quarter = |f: &Frame, extra: f64| {
+            let pts = [(2., 0., 0.), (2., 2., extra), (0., 2., 0.)]
+                .map(|(x, y, z)| at(f, x, y, z).to_array());
+            Curve::Nurbs(Arc::new(
+                NurbsCurve::new(
+                    KnotVector::new(2, vec![0., 0., 0., 1., 1., 1.]).unwrap(),
+                    pts.to_vec(),
+                    Some(vec![1., 0.5_f64.sqrt(), 1.]),
+                )
+                .unwrap(),
+            ))
+        };
+        let shapes = |f| {
+            [
+                plane(f),
+                cylinder(f, 2.),
+                sphere(f, 2.),
+                Surface::Cone(Cone::new(f, mm(2.), 0.1, Sense::Forward).unwrap()),
+                Surface::Torus(Torus::new(f, mm(1.5), mm(0.5), Sense::Forward).unwrap()),
+            ]
+        };
+        for (src, dst) in shapes(frame).into_iter().zip(shapes(dest)) {
+            let chart = src.chart().unwrap();
+            let refs = [Point3::new(2., 0., 0.), Point3::new(0., 2., 0.)].map(|p| chart.inverse(p));
+            let pc = Curve2::OnChart(Arc::new(
+                OnChart::new(quarter(&frame, 0.), chart, span, refs).unwrap(),
+            ));
+            let mut budget = Budget::new(4);
+            let result = pcurve_edge_gap(
+                &dst,
+                &pc,
+                &quarter(&dest, 0.),
+                &span,
+                Aim::Width(1e-8),
+                &mut budget,
+                &Stop::new(),
+            );
+            assert!(
+                matches!(result,Ok(b)if b.upper() < 1e-8),
+                "{dst:?} {result:?}"
+            );
+            assert_eq!(budget.used(), 4);
+            let mut work = Budget::new(20000);
+            let bad = pcurve_edge_gap(
+                &dst,
+                &pc,
+                &quarter(&dest, 0.01),
+                &span,
+                Aim::near(1e-4),
+                &mut work,
+                &Stop::new(),
+            )
+            .unwrap();
+            assert!(bad.lower() > 1e-4, "{dst:?} {bad:?}");
+            if matches!(dst, Surface::Sphere(_) | Surface::Cone(_)) {
+                // In the old frame the original curve and the edge are
+                // different. Neither the own-chart nor the cubic pass
+                // applies. Compare with the ordinary field search directly.
+                let edge = quarter(&dest, 0.01);
+                let field = PcurveField {
+                    surface: &dst,
+                    pcurve: &pc,
+                    curve: &edge,
+                    arcs: arcs_of(&dst),
+                    lift: Lift::new(&dst, &pc, &edge, (0., 1.)),
+                };
+                let aim = Aim::near(1e-4);
+                let mut breaks = knots3(&edge);
+                breaks.extend(knots2(&pc));
+                let cuts = cuts_of(0., 1., &breaks);
+                let plain = |b: &mut Budget| distance(search(&field, &cuts, aim, b, &Stop::new()));
+                let mut reference = Budget::new(20000);
+                let direct = plain(&mut reference).unwrap();
+                assert!(direct.lower() > 1e-4);
+                let n = reference.used();
+                assert!(plain(&mut Budget::new(n)).is_ok());
+                assert!(plain(&mut Budget::new(n - 1)).is_err());
+                // Never hide the cost of the unsuccessful placement proof.
+                // With its four units available the same search must finish.
+                let mut exact = Budget::new(n + 4);
+                let rerun = pcurve_edge_gap(&dst, &pc, &edge, &span, aim, &mut exact, &Stop::new())
+                    .unwrap();
+                assert_eq!(rerun, direct);
+                assert_eq!(exact.used(), n + 4);
+                let short = pcurve_edge_gap(
+                    &dst,
+                    &pc,
+                    &edge,
+                    &span,
+                    aim,
+                    &mut Budget::new(n),
+                    &Stop::new(),
+                );
+                if let Ok(b) = short {
+                    assert!(b.lower() > 1e-4);
+                } else {
+                    assert!(matches!(
+                        short,
+                        Err(GapError::Undecided {
+                            why: Short::Exhausted(_),
+                            ..
+                        })
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_chart_can_stay_behind_when_its_cylinder_and_space_curve_move() {
         let start = Frame::WORLD;
         let end = tilted();
@@ -3967,7 +4164,7 @@ fn the_one_read_centred_jet_is_the_two_read_one_bit_for_bit() {
             let mut two = c.jet_over::<Ivl, 2>(i, Approach::Above);
             two.d[1] = nurbs::second_about_middle(&c, i, two.d[1]);
             let one = nurbs::jet2_centred(&c, i);
-            let p = |q: scx_num::vector3d::Point3<Ivl>| bits(Vec3::new(q.x, q.y, q.z));
+            let p = |q: Point3<Ivl>| bits(Vec3::new(q.x, q.y, q.z));
             assert_eq!(p(one.point), p(two.point), "point over [{lo}, {hi}]");
             assert_eq!(bits(one.d[0]), bits(two.d[0]), "C' over [{lo}, {hi}]");
             assert_eq!(bits(one.d[1]), bits(two.d[1]), "C'' over [{lo}, {hi}]");

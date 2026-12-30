@@ -164,9 +164,29 @@ pub(super) fn meets_near_sides_only(
         far_rows_may_clear(n, rough.as_deref(), side)
             || (pad == 0.0
                 && corner_shape(n, side.axis).is_some()
-                && rows_may_clear(n, rough.as_deref(), side, 2, true))
+                && rows_may_clear(n, rough.as_deref(), side, 2, true, 0.))
     }) {
         return false;
+    }
+    // The interval heights bound the same homogeneous numerator
+    // as the expansions below. Test the original domain-side proof
+    // with these outward bounds first. A small or ambiguous margin
+    // still receives the exact test, including the corner cases.
+    if pad == 0.
+        && let Some(h) = rough.as_deref()
+        && h.iter().all(|v| v.is_finite())
+        && SIDES.into_iter().any(|side| {
+            if !far_rows_may_clear(n, Some(h), side) {
+                return false;
+            }
+            let Some((reach, strip)) = within(s, n, h, side, 0.) else {
+                return false;
+            };
+            let room = Ivl::from(allowed).sub_ulp(Ivl::from(reach)).lo;
+            room >= 0. && fits(k, strip, room)
+        })
+    {
+        return true;
     }
     let Some(heights) = heights(at, n) else {
         return false;
@@ -198,7 +218,7 @@ pub(super) fn meets_near_sides_only(
         }))
         || (pad == 0.0
             && SIDES.into_iter().any(|side| {
-                if !rows_may_clear(n, rough.as_deref(), side, 2, true) {
+                if !rows_may_clear(n, rough.as_deref(), side, 2, true, 0.) {
                     return false;
                 }
                 let Some(distance) = tangent_reach(n, &heights, side, allowed) else {
@@ -718,6 +738,21 @@ fn beyond_rims(
                     let Some(extra) = homogeneous(beyond, z, n) else {
                         continue;
                     };
+                    // Every admissible split includes all rows k >= p
+                    // in the far set. An interval upper bound at or
+                    // below extra makes the exact height test futile.
+                    if extra > 0.0
+                        && !rows_may_clear(
+                            n,
+                            rough.as_deref(),
+                            side,
+                            n.knot_vector(axis).degree(),
+                            false,
+                            extra,
+                        )
+                    {
+                        continue;
+                    }
                     let Some(heights) = heights(at, n) else {
                         continue;
                     };
@@ -784,6 +819,33 @@ pub(super) fn boundary_within(
                 interval: on,
             } => (pcurve, on),
         };
+        // A cheap hull can exclude a whole spline. If the hull
+        // does meet the strip, it does not restrict the fallback:
+        // use the ordinary tighter enclosure on any missed proof.
+        if let Some(p) = terminal::cover(pcurve, on.min(), on.max())
+            && p.x.is_finite()
+            && p.y.is_finite()
+        {
+            if !strip.meets(p.x, p.y) || acc <= room {
+                continue;
+            }
+            if acc > zone
+                && let EdgeShape::Curve { curve, interval } = u.edge().shape()
+                && interval == on
+                && terminal::under(
+                    face.surface(),
+                    pcurve,
+                    curve,
+                    (on.min(), on.max()),
+                    strip,
+                    room,
+                    budget,
+                )
+                .is_some()
+            {
+                continue;
+            }
+        }
         let p = pcurve.enclose_over(on.min(), on.max());
         if ![p.x.lo, p.x.hi, p.y.lo, p.y.hi]
             .iter()
@@ -934,7 +996,7 @@ fn rough_heights((o, z): (Point3, Vec3), n: &NurbsSurface<3>) -> Option<Vec<Ivl>
 /// so the exact ones decide.
 fn far_rows_may_clear(n: &NurbsSurface<3>, rough: Option<&[Ivl]>, side: Side) -> bool {
     n.period(side.axis).is_none()
-        && rows_may_clear(n, rough, side, n.knot_vector(side.axis).degree(), false)
+        && rows_may_clear(n, rough, side, n.knot_vector(side.axis).degree(), false, 0.)
 }
 
 // A corner may exempt one common end column across all far rows.
@@ -946,6 +1008,7 @@ fn rows_may_clear(
     side: Side,
     first: usize,
     corner: bool,
+    clearance: f64,
 ) -> bool {
     let Some(rough) = rough else {
         return true;
@@ -969,7 +1032,7 @@ fn rows_may_clear(
                 return true;
             };
             let top = if way > 0.0 { x.hi } else { -x.lo };
-            if top <= 0.0 {
+            if top <= clearance {
                 if !corner
                     || (column != 0 && column + 1 != across)
                     || exempt.is_some_and(|c| c != column)
@@ -2129,3 +2192,6 @@ mod tests {
         ));
     }
 }
+
+#[path = "side/terminal.rs"]
+mod terminal;

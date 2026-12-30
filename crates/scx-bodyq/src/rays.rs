@@ -117,7 +117,17 @@ pub(crate) fn cast(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Cast, BodyqError> {
-    cast_read(body, None, p, d, len, Rays::Certified(proofs), budget, stop)
+    cast_read(
+        body,
+        None,
+        p,
+        d,
+        len,
+        Rays::Certified(proofs),
+        budget,
+        stop,
+        None,
+    )
 }
 
 /// [`cast`] against the faces of the shell `only` alone (every face when `None`), `len`
@@ -141,6 +151,7 @@ pub(crate) fn cast_in(
         Rays::Certified(Proofs::Prove),
         budget,
         stop,
+        None,
     )
 }
 
@@ -156,7 +167,17 @@ pub(crate) fn cast_sampled(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Cast, BodyqError> {
-    cast_read(body, None, p, d, len, Rays::Sampled(licence), budget, stop)
+    cast_read(
+        body,
+        None,
+        p,
+        d,
+        len,
+        Rays::Sampled(licence),
+        budget,
+        stop,
+        None,
+    )
 }
 
 /// [`cast_in`], the faces read as `rays` says.
@@ -170,6 +191,7 @@ fn cast_read(
     rays: Rays<'_, '_>,
     budget: &mut Budget,
     stop: &Stop,
+    aim: Option<scx_brep::FaceId>,
 ) -> Result<Cast, BodyqError> {
     let far = p + d * len;
     let Some(span) = Extent3d::spanning(p, far) else {
@@ -189,6 +211,17 @@ fn cast_read(
         })
         .collect();
     faces.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.id().cmp(&b.1.id())));
+    if let Some(id) = aim {
+        let Some(index) = faces.iter().position(|(_, f)| f.id() == id) else {
+            return Ok(Cast::Unclean);
+        };
+        // Establish an upper bound on the first hit. All earlier
+        // candidates remain in their original distance order after it.
+        let Some(prefix) = faces.get_mut(..=index) else {
+            return Ok(Cast::Unclean);
+        };
+        prefix.rotate_right(1);
+    }
     let ray = BodyqError::Defect(BodyqDefect::Ray);
     let curve = Curve::Line(Line::new(p, d).map_err(|_| ray)?);
     let ce = Extent1d::new(0.0, len).ok_or(ray)?;
@@ -199,6 +232,8 @@ fn cast_read(
     let mut horizon = len;
     for (t0, face) in &faces {
         if *t0 > horizon {
+            // A preferred face, if any, was first and its entry is at
+            // most len. The remaining candidates are in increasing order.
             break;
         }
         stop.check()?;
@@ -222,6 +257,29 @@ fn cast_read(
             Rays::Sampled(_) => read_stated(face.surface(), &se, zone),
         };
         let res = body.resolution();
+        if aim.is_some()
+            && let Surface::Nurbs(n) = face.surface()
+        {
+            // A facing probe may decline cheaply. The ordinary solver
+            // remains responsible for all inconclusive configurations.
+            if horizon >= len || n.points().points().len() > PROBE_LIMIT {
+                return Ok(Cast::Unclean);
+            }
+            let Curve::Line(line) = &curve else {
+                return Ok(Cast::Unclean);
+            };
+            let guard = (c + gap).next_up();
+            let upper = (horizon + guard).next_up();
+            budget.charge(n.points().points().len() as u64)?;
+            if !guard.is_finite()
+                || guard <= 0.
+                || !upper.is_finite()
+                || aim::hidden(n, se, p, d, line.direction(), upper, guard, stop).is_none()
+            {
+                return Ok(Cast::Unclean);
+            }
+            continue;
+        }
         let read = match rays {
             Rays::Sampled(licence) => {
                 intersect_line_sampled(licence, &curve, &ce, &target, &se, res, budget, stop)
@@ -446,3 +504,34 @@ impl Tube {
         Ok(!hits.is_empty())
     }
 }
+
+/// Limit the optional probe to small nets. A miss or an inconclusive
+/// enclosure returns to the ordinary rays with their full shares.
+pub(crate) const PROBE_LIMIT: usize = 512;
+
+/// Try the target first. The ordinary nearest-hit, competing-face and
+/// edge checks still apply to every candidate before the horizon.
+pub(crate) fn cast_aim(
+    body: &Brep,
+    shell: ShellId,
+    target: scx_brep::FaceId,
+    p: Point3,
+    d: Vec3,
+    len: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Cast, BodyqError> {
+    cast_read(
+        body,
+        Some(shell),
+        p,
+        d,
+        len,
+        Rays::Certified(Proofs::Prove),
+        budget,
+        stop,
+        Some(target),
+    )
+}
+
+mod aim;

@@ -114,6 +114,7 @@ use crate::{Curve, Property, PropertyError, Zero};
 /// `ENCLOSED_PIECES`).
 const ENCLOSED_PIECES: usize = 8;
 
+mod bounds;
 mod minimum;
 pub(crate) use minimum::Named;
 mod beside;
@@ -748,6 +749,17 @@ impl ShapeCheck {
                             }
                         }
                     }
+                }
+                // Preserve the first readings and any answer asked of a
+                // crossing. Only a proof over *every* active span can
+                // finish all remaining speed and radius searches at once.
+                if first_only
+                    && radius == RadiusRule::Check
+                    && !stops.contains(&true)
+                    && reads.iter().all(|&(s, r)| s.is_none() && r.is_none())
+                    && bounds::clear(&curve, tol, radius_tol, budget, stop)
+                {
+                    reads.clear();
                 }
                 for (w, &(read_slow, read_tight)) in cuts.windows(2).zip(&reads) {
                     let [a, b] = *w else { continue };

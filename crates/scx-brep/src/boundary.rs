@@ -1988,6 +1988,11 @@ fn met(p: P, h: Extent2d) -> P {
 }
 
 fn at(curve: &Curve2, t: f64) -> Option<P> {
+    if let Curve2::Nurbs(n) = curve
+        && let Some([x, y]) = crate::cells::knot_point(n, t)
+    {
+        return Some(Point2::new(x, y));
+    }
     let p = curve.point_over(Ivl::from(t));
     (p.x.is_finite() && p.y.is_finite()).then_some(p)
 }

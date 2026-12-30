@@ -390,8 +390,110 @@ pub(crate) fn curve_box(geom: &EdgeGeom) -> Option<Extent3d> {
         .copied()
 }
 
+/// A certified polynomial curve value at an interpolating or C1 knot.
+/// The span is read on the right, except at the upper domain bound.
+/// Full multiplicity gives a single control, one missing copy gives one
+/// knot insertion. Other cases retain the general evaluator.
+#[must_use]
+pub fn knot_point<const D: usize>(n: &scx_nurbs::NurbsCurve<D>, t: f64) -> Option<[Ivl; D]> {
+    if n.is_rational() || !(n.domain().min() <= t && t <= n.domain().max()) {
+        return None;
+    }
+    let s = n.knot_vector().span(t, scx_nurbs::Approach::Above).ok()?;
+    let p = n.degree();
+    let k = n.knots();
+    let v = n.points();
+    let i = s.checked_sub(p)?;
+    let (a, b, j) = if *k.get(s)? == t && *k.get(s + 1)? > t {
+        let l = *k.get(i + 1)?;
+        if l == t {
+            return Some(v.get(i)?.map(Ivl::from));
+        }
+        if p < 2 || *k.get(i + 2)? != t {
+            return None;
+        }
+        (l, *k.get(s + 1)?, i)
+    } else if *k.get(s + 1)? == t && *k.get(s)? < t {
+        let r = *k.get(s + p)?;
+        if r == t {
+            return Some(v.get(s)?.map(Ivl::from));
+        }
+        if p < 2 || *k.get(s + p - 1)? != t {
+            return None;
+        }
+        (*k.get(s)?, r, s.checked_sub(1)?)
+    } else {
+        return None;
+    };
+    if !(a < t && t < b) {
+        return None;
+    }
+    let h = Ivl::from(b) - Ivl::from(a);
+    if !h.is_finite() || h.lo <= 0. {
+        return None;
+    }
+    let f = (Ivl::from(t) - Ivl::from(a)) / h;
+    let x = v.get(j)?.map(Ivl::from);
+    let y = v.get(j + 1)?.map(Ivl::from);
+    let mut value = x;
+    for (a, b) in value.iter_mut().zip(y) {
+        *a = *a + (b - *a) * f;
+    }
+    value.iter().all(|z| z.is_finite()).then_some(value)
+}
+
+/// On one polynomial knot span every derivative coordinate is a sum
+/// of consecutive control differences with nonnegative coefficients.
+/// Hence each coordinate with ordered controls takes both extrema at
+/// endpoints. Check each direction independently, including constants.
+/// At an interior end knot require continuity for above-side evaluation.
+pub(crate) fn ordered_span<const D: usize>(n: &scx_nurbs::NurbsCurve<D>, iv: Extent1d) -> bool {
+    use scx_nurbs::Approach;
+    let (a, b) = (iv.min(), iv.max());
+    if n.is_rational() || !(n.domain().min() <= a && a < b && b <= n.domain().max()) {
+        return false;
+    }
+    let Ok(s) = n.knot_vector().span(a, Approach::Above) else {
+        return false;
+    };
+    let Some(&end) = n.knots().get(s + 1) else {
+        return false;
+    };
+    if b > end
+        || (end == b && b < n.domain().max() && n.knots().get(s + 1 + n.degree()) == Some(&b))
+    {
+        return false;
+    }
+    let Some(ctrl) = s
+        .checked_sub(n.degree())
+        .and_then(|i| n.points().get(i..=s))
+    else {
+        return false;
+    };
+    (0..D).all(|d| {
+        let pairs = || {
+            ctrl.array_windows::<2>()
+                .filter_map(|[x, y]| x.get(d).zip(y.get(d)))
+        };
+        pairs().all(|(a, b)| a <= b) || pairs().all(|(a, b)| a >= b)
+    })
+}
+
 /// The hull of the interval enclosures of `curve` over `EDGE_PARTS` parts of `interval`.
 fn enclose_curve(curve: &Curve, interval: Extent1d) -> Option<Extent3d> {
+    if let Curve::Nurbs(n) = curve
+        && ordered_span(n, interval)
+        && let Some(a) = point_box(knot_point(n, interval.min()).map_or_else(
+            || curve.point_over(Ivl::from(interval.min())),
+            |[x, y, z]| Point3::new(x, y, z),
+        ))
+        && let Some(b) = point_box(knot_point(n, interval.max()).map_or_else(
+            || curve.point_over(Ivl::from(interval.max())),
+            |[x, y, z]| Point3::new(x, y, z),
+        ))
+    {
+        return Some(a.union(b));
+    }
     let n = if matches!(curve, Curve::Line(_)) {
         1
     } else {
@@ -596,5 +698,117 @@ mod over_the_cut {
             let short = boxed([k, k], [5.6, 6.0], [0.2, 1.9]);
             assert!(outside(short, over, v) > 1.0, "{k}");
         }
+    }
+}
+
+#[cfg(test)]
+mod knot_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use scx_nurbs::{KnotVector, NurbsCurve};
+    #[test]
+    fn one_missing_copy_at_a_nonuniform_join() {
+        for p in 2..=10 {
+            for shift in [-693000., 0., 630000.] {
+                let mut knots = vec![0.; p + 1];
+                knots.extend(std::iter::repeat_n(0.25, p - 1));
+                knots.extend(std::iter::repeat_n(1., p + 1));
+                let pts = (0..2 * p)
+                    .map(|i| [shift + i as f64, shift - 2. * i as f64])
+                    .collect::<Vec<_>>();
+                let c =
+                    NurbsCurve::new(KnotVector::new(p, knots).unwrap(), pts.clone(), None).unwrap();
+                for (u, r) in [(0., 0.), (0.25, p as f64 - 0.75), (1., (2 * p - 1) as f64)] {
+                    let [x, y] = knot_point(&c, u).unwrap();
+                    assert!(
+                        x.lo <= shift + r
+                            && x.hi >= shift + r
+                            && y.lo <= shift - 2. * r
+                            && y.hi >= shift - 2. * r
+                    );
+                }
+                for u in [-0.125, 0.125, 0.75, 1.125] {
+                    assert!(knot_point(&c, u).is_none());
+                }
+            }
+        }
+    }
+    #[test]
+    fn nonclamped_endpoints_and_smooth_knots() {
+        let c = NurbsCurve::new(
+            KnotVector::new(2, vec![-1., -1., 0., 1., 2., 3., 3.]).unwrap(),
+            vec![[0., 0.], [2., -2.], [4., -4.], [6., -6.]],
+            None,
+        )
+        .unwrap();
+        for (u, t) in [(0., 1.), (1., 3.), (2., 5.)] {
+            let [x, y] = knot_point(&c, u).unwrap();
+            assert!(x.lo <= t && t <= x.hi && y.lo <= -t && -t <= y.hi);
+        }
+        let c = NurbsCurve::new(
+            KnotVector::new(3, vec![0., 0., 0., 0., 1., 2., 2., 2., 2.]).unwrap(),
+            vec![[0., 0.], [2., -2.], [4., -4.], [6., -6.], [8., -8.]],
+            None,
+        )
+        .unwrap();
+        assert!(knot_point(&c, 1.).is_none());
+    }
+    fn quadratic(points: Vec<[f64; 2]>, weights: Option<Vec<f64>>) -> NurbsCurve<2> {
+        NurbsCurve::new(
+            KnotVector::new(2, vec![0., 0., 0., 1., 1., 1.]).unwrap(),
+            points,
+            weights,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn the_edge_box_holds_the_span_and_its_middle_with_or_without_a_turn() {
+        for arch in [false, true] {
+            let (middle, end) = if arch { (2., 0.) } else { (-1., -2.) };
+            let spline = NurbsCurve::new(
+                KnotVector::new(2, vec![0., 0., 0., 1., 1., 1.]).unwrap(),
+                vec![[0., 0., 3.], [1., middle, 3.], [2., end, 3.]],
+                None,
+            )
+            .unwrap();
+            let curve = Curve::Nurbs(std::sync::Arc::new(spline));
+            for (a, b) in [(0., 1.), (0.25, 0.75)] {
+                let bounds = enclose_curve(&curve, Extent1d::new(a, b).unwrap()).unwrap();
+                let lo = bounds.min().to_array();
+                let hi = bounds.max().to_array();
+                // Dyadic arguments keep the independent quadratic formula exact.
+                for i in 0..=128 {
+                    let t = a + (b - a) * f64::from(i) / 128.;
+                    let y = if arch { 4. * t * (1. - t) } else { -2. * t };
+                    for ((lower, upper), value) in lo.into_iter().zip(hi).zip([2. * t, y, 3.]) {
+                        assert!(
+                            lower <= value && value <= upper,
+                            "{arch} {a} {b} {t} {value}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_proved_polynomial_span_uses_the_endpoint_box() {
+        let full = Extent1d::new(0., 1.).unwrap();
+        let arch = quadratic(vec![[0., 0.], [1., 2.], [2., 0.]], None);
+        assert!(!ordered_span(&arch, full));
+        let rational = quadratic(vec![[0., 0.], [1., 1.], [2., 1.]], Some(vec![1., 2., 1.]));
+        assert!(!ordered_span(&rational, full));
+        let ordered = quadratic(vec![[0., 2.], [1., 1.], [2., 1.]], None);
+        assert!(!ordered_span(&ordered, Extent1d::new(-1., 1.).unwrap()));
+        assert!(!ordered_span(&ordered, Extent1d::new(0., 2.).unwrap()));
+        let poly = NurbsCurve::new(
+            KnotVector::new(1, vec![0., 0., 0.5, 1., 1.]).unwrap(),
+            vec![[0., 0.], [1., 2.], [2., 0.]],
+            None,
+        )
+        .unwrap();
+        assert!(!ordered_span(&poly, full));
+        assert!(ordered_span(&poly, Extent1d::new(0., 0.5).unwrap()));
+        assert!(ordered_span(&poly, Extent1d::new(0.5, 1.).unwrap()));
     }
 }

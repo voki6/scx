@@ -35,6 +35,12 @@ pub(super) fn scan(
     Ok(found)
 }
 
+pub(super) mod linear;
+pub(super) mod surface_joint;
+mod trace_strip;
+pub(super) mod transverse;
+mod wall_strip;
+
 /// A blend beyond the end of a cylinder (#798). Read the cylinder's
 /// axial extent on the trim itself: pulling a space arc's box through
 /// a tilted frame can carry the cylinder far past its end. Cut only
@@ -695,6 +701,62 @@ pub(super) fn near_trim(
         }
     }
     None
+}
+
+mod controls;
+mod outside;
+mod sectorplane;
+/// Squared length of the rational trigonometric pair, enclosing
+/// all four rounded rotations of the cylinder's unit quarter.
+fn arc_scale(c: &scx_surface::Cylinder) -> Option<Ivl> {
+    let arcs = c.arcs();
+    let mut r = None;
+    for k in 0..4 {
+        let t = (f64::from(k) + 0.5) * arcs.span();
+        let (p, q) = arcs.cos_sin(Ivl::from(t), arcs.piece(t, scx_nurbs::Approach::Above));
+        let m = p.square() + q.square();
+        r = Some(r.map_or(m, |v: Ivl| v.hull(m)));
+    }
+    r
+}
+
+/// Width of |(P-O) x Z| on the cylinder. Do not assume the stored frame
+/// is orthonormal. Each rational quarter rotates a unit pair by its
+/// rounded midpoint pair, whose squared length is constant on the arc.
+fn radial_width(c: &scx_surface::Cylinder) -> Option<Ivl> {
+    let f = c.frame();
+    let [x, y, z] = [f.x(), f.y(), f.z()].map(|v| v.as_vec().map(Ivl::from));
+    let (a, b) = (x.cross(z), y.cross(z));
+    let one = Ivl::from(1.);
+    let err = Ivl::from((a.dot(a) - one).mag()) + Ivl::from((b.dot(b) - one).mag());
+    let delta = err + Ivl::from(2.) * Ivl::from(a.dot(b).mag());
+    let rho = arc_scale(c)?;
+    let bound = (rho * (one + Ivl::new(-delta.hi, delta.hi))).sqrt() * Ivl::from(c.radius().mm());
+    (bound.is_finite() && bound.lo > 0.).then_some(bound)
+}
+// Keep the same proof order for every grant. Cap only this scan,
+// and let the caller report exhaustion of the pair budget.
+const CYLINDER_WORK: u64 = 1 << 12;
+pub(super) fn far_cylinder(
+    a: Face<'_>,
+    b: Face<'_>,
+    allowed: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Option<()> {
+    let mut share = Budget::new(budget.remaining().min(CYLINDER_WORK));
+    let (w, f) = if matches!(a.surface(), Surface::Cylinder(_)) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let ok = match f.surface() {
+        Surface::Nurbs(_) => sectorplane::prove(w, f, allowed, &mut share, stop),
+        Surface::Plane(_) => outside::prove(w, f, allowed, &mut share, stop),
+        _ => None,
+    };
+    budget.record(share.used().min(CYLINDER_WORK));
+    ok.filter(|()| share.used() <= share.limit())
 }
 
 #[cfg(test)]

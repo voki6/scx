@@ -212,7 +212,9 @@ const RAY_WORK: u64 = 1 << 16;
 /// faces through a point inside it, from either end: the way that stands furthest off the
 /// face's edges. The start is on the side that reaches infinity, and so is all of the ray up
 /// to the first face it meets: the region on that face's near side is the answer. The hits are
-/// certified as [`shell_side`]'s are, so no volume is measured and none need be large enough to
+/// certified as [`shell_side`]'s are. Where the first aim is a spline, one extra ray may
+/// first target a nearby plane, provided there is room for it as well as all the ordinary
+/// rays. The order and the direction are hints only. No volume is measured and none need be large enough to
 /// measure. The first clean one ends it: two of a closed shell never disagree.
 ///
 /// # Errors
@@ -224,6 +226,22 @@ pub fn beyond_shell(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Option<RegionId>, BodyqError> {
+    beyond_with(body, shell, budget, stop, |b, faces, share| {
+        planar_aim(body, shell, b, faces, share, stop)
+    })
+}
+
+fn beyond_with(
+    body: &Brep,
+    shell: ShellId,
+    budget: &mut Budget,
+    stop: &Stop,
+    probe: impl FnOnce(
+        Extent3d,
+        &[scx_brep::Face<'_>],
+        &mut Budget,
+    ) -> Result<Option<RegionId>, BodyqError>,
+) -> Result<Option<RegionId>, BodyqError> {
     stop.check()?;
     let Some(b) = shell_box(body, shell)? else {
         return Ok(None);
@@ -234,6 +252,22 @@ pub fn beyond_shell(
     let mut faces: Vec<_> = s.faces().map(|(f, _)| f).collect();
     faces.sort_unstable_by_key(|f| f.id());
     faces.dedup_by_key(|f| f.id());
+    // The optional direction may encounter a face that no ordinary ray
+    // needs to read. Its errors cannot answer the ordinary query. Keep
+    // cancellation and the work spent, and reserve every ordinary share.
+    if budget.remaining() >= RAY_WORK * (1 + 2 * AIMS as u64) {
+        let mut share = Budget::new(RAY_WORK);
+        let result = probe(b, &faces, &mut share);
+        // The rejected charge is recorded even if it is larger than
+        // the entire grant. The optional probe owns at most its grant.
+        budget.charge(share.used().min(share.limit()))?;
+        stop.check()?;
+        match result {
+            Ok(Some(region)) => return Ok(Some(region)),
+            Err(BodyqError::Cancelled) => return Err(BodyqError::Cancelled),
+            Ok(None) | Err(_) => {}
+        }
+    }
     let aims = faces.into_iter().filter_map(|f| {
         let uv = f.inner_uv()?;
         Some((
@@ -277,4 +311,199 @@ pub fn shell_box(body: &Brep, shell: ShellId) -> Result<Option<Extent3d>, BodyqE
         b = Some(b.map_or(fb, |b| b.union(fb)));
     }
     Ok(b)
+}
+
+// Look for a supporting planar face before asking a nonlinear ray
+// intersection. Try only an aim the existing search can use. The
+// order and the direction are hints; cast_read still certifies the hit,
+// every intervening face, and all nearby edges and vertices.
+fn planar_aim(
+    body: &Brep,
+    shell: ShellId,
+    bounds: Extent3d,
+    faces: &[scx_brep::Face<'_>],
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<RegionId>, BodyqError> {
+    use scx_surface::Surface;
+    if !faces.first().is_some_and(|f| {
+        matches!(f.surface(), Surface::Nurbs(n)
+            if n.points().points().len() <= crate::rays::PROBE_LIMIT)
+    }) {
+        return Ok(None);
+    }
+    let Some((f, uv)) = ranked_plane(faces, budget, stop)? else {
+        return Ok(None);
+    };
+    let Some(n) = f.surface().normal(uv, ABOVE) else {
+        return Ok(None);
+    };
+    let p = f.surface().point(uv);
+    let reach = bounds.max_distance_to_point(p) * 1.0625 + 1.;
+    let axis = n.as_vec();
+    let d = if axis.dot(bounds.mid() - p) >= 0. {
+        axis
+    } else {
+        -axis
+    };
+    let start = p - d * reach;
+    if !start.is_finite() || !(reach * 2.).is_finite() || bounds.contains_point(start, 0.0) {
+        return Ok(None);
+    }
+    match crate::rays::cast_aim(body, shell, f.id(), start, d, 2. * reach, budget, stop)? {
+        Cast::Clean(region) => Ok(region),
+        Cast::Unclean => Ok(None),
+    }
+}
+
+// The number of faces considered is bounded, but a single plane may
+// contain arbitrarily many loops. Charge before each block, even for
+// the first candidate. The same optional share pays for its scan.
+fn ranked_plane<'a>(
+    faces: &[scx_brep::Face<'a>],
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<(scx_brep::Face<'a>, scx_num::vector2d::Point2)>, BodyqError> {
+    let mut pay = |n| -> Result<(), BodyqError> {
+        stop.check()?;
+        budget.charge(n)?;
+        Ok(())
+    };
+    let mut best = None;
+    for &f in faces.iter().take(AIMS) {
+        if !matches!(f.surface(), scx_surface::Surface::Plane(_)) {
+            continue;
+        }
+        let mut cost = 0usize;
+        for (i, u) in f.uses().enumerate() {
+            if i % 64 == 0 {
+                pay(1)?;
+            }
+            cost = cost.saturating_add(match u.edge().shape() {
+                scx_brep::EdgeShape::Curve {
+                    curve: scx_curve::Curve::Nurbs(n),
+                    ..
+                } => n.points().len(),
+                _ => 1,
+            });
+        }
+        if best.is_none_or(|(least, _)| cost < least) {
+            best = Some((cost, f));
+        }
+    }
+    let Some((_, f)) = best else { return Ok(None) };
+    Ok(f.record().inner_uv_by(pay)?.map(|uv| (f, uv)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scx_brep::Document;
+    use scx_testkit::bodies::spline_block;
+
+    #[test]
+    fn ranking_and_scanning_a_single_perforated_plane_spend_the_probe_share() {
+        use scx_num::{frame::Frame, units::Length};
+        use scx_testkit::bodies::made::{Hole, plate};
+        let doc = Document::default();
+        let holes: Vec<_> = (0..129)
+            .map(|i| Hole {
+                centre: [2. + 4. * f64::from(i), 2.],
+                radius: 1.,
+            })
+            .collect();
+        let made = plate(&Frame::WORLD, [516., 4.], Length::from_mm(1.), &holes, &doc).unwrap();
+        let body = made.body;
+        let plane = body
+            .faces()
+            .find(|f| f.loops().len() == holes.len() + 1)
+            .unwrap();
+        let blocks = (plane.uses().count() as u64).div_ceil(64);
+        assert!(blocks > 1);
+        let stop = Stop::new();
+        // One block is too little to rank it. All the blocks still
+        // leave nothing for the interior search.
+        for grant in [1, blocks] {
+            let mut short = Budget::new(grant);
+            assert!(matches!(
+                ranked_plane(&[plane], &mut short, &stop),
+                Err(BodyqError::Exhausted { .. })
+            ));
+        }
+        let mut ample = Budget::unlimited();
+        let (got, uv) = ranked_plane(&[plane], &mut ample, &stop).unwrap().unwrap();
+        assert_eq!(got.id(), plane.id());
+        assert_eq!(Some(uv), plane.inner_uv());
+        assert!(ample.used() > blocks);
+        stop.set();
+        let mut short = Budget::new(0);
+        assert!(matches!(
+            ranked_plane(&[plane], &mut short, &stop),
+            Err(BodyqError::Cancelled)
+        ));
+        assert_eq!(short.used(), 0);
+    }
+
+    #[test]
+    fn only_a_cancelled_probe_can_prevent_the_ordinary_ray() {
+        let doc = Document::default();
+        let block = spline_block(
+            (2, &[0., 0., 0., 1., 1., 1.]),
+            &[[0., 0.], [0.5, 0.1], [1., 0.]],
+            1.,
+            [0., 1.],
+            &doc,
+        )
+        .unwrap();
+        let (body, _) = block.draft.finish(&doc).unwrap();
+        let shell = body.shells().next().unwrap().id();
+        let stop = Stop::new();
+        // One unit below the threshold forces the original ray order.
+        let mut ordinary = Budget::new(RAY_WORK * (1 + 2 * AIMS as u64) - 1);
+        let expected = beyond_shell(&body, shell, &mut ordinary, &stop).unwrap();
+        assert!(expected.is_some());
+        // Inject a failure on the back plane. The first ordinary ray
+        // is on the other side of the block and still decides.
+        let back = body
+            .faces()
+            .find(|f| f.bounding_box().is_some_and(|b| b.min().y > 0.9))
+            .unwrap()
+            .id();
+        for error in [
+            BodyqDefect::NoUvBox { face: back },
+            BodyqDefect::Surface { face: back },
+        ] {
+            let mut work = Budget::unlimited();
+            let found = beyond_with(&body, shell, &mut work, &stop, |_, _, share| {
+                share.charge(7)?;
+                Err(BodyqError::Defect(error))
+            })
+            .unwrap();
+            assert_eq!(found, expected);
+            assert_eq!(work.used(), ordinary.used() + 7);
+        }
+        // At admission the probe can use its whole grant, but no
+        // part of a refused charge may spill into the ordinary rays.
+        let reserve = RAY_WORK * (2 * AIMS as u64);
+        for over in [1, 257, u64::MAX] {
+            let mut work = Budget::new(RAY_WORK + reserve);
+            let found = beyond_with(&body, shell, &mut work, &stop, |_, _, share| {
+                share.charge(RAY_WORK)?;
+                share.charge(over)?;
+                unreachable!()
+            })
+            .unwrap();
+            assert_eq!(found, expected);
+            assert_eq!(work.remaining(), reserve - ordinary.used());
+        }
+        let cancelled = beyond_with(&body, shell, &mut Budget::unlimited(), &stop, |_, _, _| {
+            Err(BodyqError::Cancelled)
+        });
+        assert!(matches!(cancelled, Err(BodyqError::Cancelled)));
+        let stopped = beyond_with(&body, shell, &mut Budget::unlimited(), &stop, |_, _, _| {
+            stop.set();
+            Ok(expected)
+        });
+        assert!(matches!(stopped, Err(BodyqError::Cancelled)));
+    }
 }

@@ -245,6 +245,52 @@ fn creased_on(s: &NurbsSurface<3>, axis: ParamAxis, knot: f64, lines: &[f64]) ->
         let (nb, na) = (bu.cross(bv), au.cross(av));
         let (mb, ma) = (nb.length(), na.length());
         mb > EFF_ZERO && ma > EFF_ZERO && nb.dot(na) <= COS_ONE_DEG * mb * ma
+    }) && !exact_join(s, axis, knot)
+}
+
+/// At multiplicity p the adjacent spans meet at control row i.
+/// Equal homogeneous control differences give the same one-sided
+/// derivatives up to the (positive) ratio of the two knot widths.
+/// The shared row has the same transverse derivative. This survives
+/// perspective division wherever the weight is positive, so evaluating
+/// derivatives in world coordinates cannot establish a crease here.
+/// Singularities are still subject to the separate regularity tests.
+fn exact_join(s: &NurbsSurface<3>, axis: ParamAxis, knot: f64) -> bool {
+    fn midpoint(a: f64, b: f64, c: f64) -> bool {
+        // FastTwoSum, larger magnitude first. Require zero residual.
+        let (x, y) = if a.abs() >= c.abs() { (a, c) } else { (c, a) };
+        let sum = x + y;
+        sum.is_finite() && sum == b + b && y == sum - x
+    }
+    let knots = s.knots(axis);
+    let at = knots.partition_point(|&x| x < knot);
+    let Some(i) = at.checked_sub(1) else {
+        return false;
+    };
+    if i == 0 || s.degree(axis) == 0 || knots.partition_point(|&x| x <= knot) - at != s.degree(axis)
+    {
+        return false;
+    }
+    let net = s.weighted_points().unwrap_or_else(|| s.points());
+    let u = axis == ParamAxis::U;
+    let n = if u { net.ncols() } else { net.nrows() };
+    let get = |a, b| {
+        let (r, c) = if u { (a, b) } else { (b, a) };
+        let [x, y, z] = *net.get(r, c)?;
+        let w = match s.weights() {
+            Some(ws) => *ws.get(r, c)?,
+            None => 1.0,
+        };
+        (w > 0.0).then_some([x, y, z, w])
+    };
+    (0..n).all(|j| {
+        let (Some(a), Some(b), Some(c)) = (get(i - 1, j), get(i, j), get(i + 1, j)) else {
+            return false;
+        };
+        a.into_iter()
+            .zip(b)
+            .zip(c)
+            .all(|((x, y), z)| midpoint(x, y, z))
     })
 }
 
@@ -379,6 +425,13 @@ pub(super) fn sides_overlap(s: &NurbsSurface<3>) -> Option<Flaw> {
         let (c0, c1) = ends(s, axis);
         let side = |c: f64| s.iso(axis, c).ok().map(|n| Curve::Nurbs(Arc::new(n)));
         let (first, second) = (side(c0)?, side(c1)?);
+        if let (Curve::Nurbs(a), Curve::Nurbs(b)) = (&first, &second)
+            && separated::proved(a, b, x_tol).is_some()
+            && first.coincidence_pieces(a.domain(), x_tol).is_some()
+            && second.coincidence_pieces(b.domain(), x_tol).is_some()
+        {
+            return None;
+        }
         let (p1, p2) = (hulled_pieces(&first)?, hulled_pieces(&second)?);
         let size = |p: &[(Extent1d, Extent3d)]| {
             p.iter()
@@ -441,4 +494,65 @@ pub(super) fn sides_overlap(s: &NurbsSurface<3>) -> Option<Flaw> {
         });
         overlaps.then_some(Flaw::SidesOverlap { axis })
     })
+}
+
+#[path = "base/separated.rs"]
+mod separated;
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+    use scx_nurbs::KnotVector;
+    use scx_nurbs_surface::Net;
+
+    fn patch(
+        axis: ParamAxis,
+        origin: f64,
+        width: f64,
+        bent: f64,
+        rational: bool,
+    ) -> NurbsSurface<3> {
+        let k = KnotVector::new(
+            2,
+            vec![0., 0., 0., 1., 1., 1. + width, 1. + width, 1. + width],
+        )
+        .unwrap();
+        let l = KnotVector::new(1, vec![0., 0., 1., 1.]).unwrap();
+        let mut pts = vec![];
+        let mut w = vec![];
+        let u = axis == ParamAxis::U;
+        let (nr, nc, rows, cols) = if u { (5, 2, k, l) } else { (2, 5, l, k) };
+        for i in 0..nr {
+            for j in 0..nc {
+                let (a, b) = if u { (i, j) } else { (j, i) };
+                let z = if a > 2 { bent * (a - 2) as f64 } else { 0.0 };
+                let r = if b == 0 { 1.0 } else { 0.5 };
+                pts.push([origin + a as f64, origin + b as f64, origin + z]);
+                w.push(r);
+            }
+        }
+        NurbsSurface::new(
+            rows,
+            cols,
+            Net::new(nr, nc, pts).unwrap(),
+            rational.then(|| Net::new(nr, nc, w).unwrap()),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn exact_homogeneous_join_does_not_hide_a_genuine_turn() {
+        for axis in [ParamAxis::U, ParamAxis::V] {
+            for origin in [0., 1_000_000., -1_000_000.] {
+                for width in [0.5, 1.0, 2.0] {
+                    for rational in [false, true] {
+                        for bend in [0., -0.125, 0.125, 0.000000001] {
+                            let s = patch(axis, origin, width, bend, rational);
+                            assert_eq!(exact_join(&s, axis, 1.), bend == 0.);
+                            assert_eq!(creased_at(&s, axis, 1.), bend.abs() > 0.1);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

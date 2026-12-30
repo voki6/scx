@@ -4215,8 +4215,7 @@ fn analytic_gap(
             return Ok(b);
         }
     }
-    if let Some(upper) =
-        chart::placed_cylinder(surface, pcurve, curve, (lo, hi), spans, budget, stop)
+    if let Some(upper) = chart::placed_chart(surface, pcurve, curve, (lo, hi), spans, budget, stop)
         && aim.met(Bracket { lower: 0., upper })
     {
         return Ok(Bracket { lower: 0., upper });
@@ -4262,7 +4261,7 @@ pub enum GapRoute {
     /// applies only to a spline pcurve, not to a chart one, does not read it. Where the chart
     /// pcurve's closed form does not meet the aim, its spans are searched on their Bézier
     /// pieces (row PF3790), cut in the same order whatever the aim, as the search's are.
-    /// A cylinder in a changed frame uses the original spans without refinement.
+    /// An analytic surface in a changed frame refines a fixed envelope over its spans.
     /// There the aim tests only the resulting bracket.
     Analytic,
     /// Through a NURBS net (a NURBS surface, or a procedural one read through its net): the

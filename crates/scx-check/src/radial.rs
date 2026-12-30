@@ -102,12 +102,19 @@ use crate::error::CheckError;
 use crate::findings::{Finding, Undecided, Why};
 use crate::gaps::{Found, reach_mm};
 
+mod across;
 mod ball;
+mod chain;
 mod coaxial;
 mod coil;
+mod crossbar;
+mod direction;
+mod ident;
 #[cfg(test)]
 mod kinked;
+mod rail;
 mod sections;
+mod sector;
 mod sides;
 
 /// The most pieces each run of one edge's certificate (the stretch between two kinks or
@@ -220,6 +227,9 @@ impl<'a> Edgewise<'a> {
     /// Sets up `edge` (a curve edge with at least two fins); `zone` is the body's
     /// resolution. `None` when a use has no pcurve or the middle has no tangent or normal.
     pub(crate) fn new(edge: Edge<'a>, zone: f64) -> Option<Self> {
+        Self::with_turns(edge, zone, &Turns::default())
+    }
+    fn with_turns(edge: Edge<'a>, zone: f64, turns: &Turns<'_>) -> Option<Self> {
         let EdgeShape::Curve { curve, interval } = edge.shape() else {
             return None;
         };
@@ -287,7 +297,10 @@ impl<'a> Edgewise<'a> {
             });
         }
         let kinks = kinks(curve, lo, hi);
-        let bends = bends(curve, lo, hi);
+        let bends = match curve {
+            Curve::Nurbs(n) => from_prefix(n, lo, hi, turns.get(n)),
+            _ => bends(curve, lo, hi),
+        };
         let speed = (curve.point(hi) - curve.point(lo)).length() / (hi - lo);
         Some(Self {
             curve,
@@ -402,6 +415,326 @@ impl<'a> Edgewise<'a> {
         Ivl::new(self.lo, self.hi)
     }
 
+    // For a plane and a tensor surface on opposite sides of a
+    // conic, test the determinant before introducing correlated
+    // interval copies of T. With the two oriented normals A,B,
+    // [(A x T) x (B x T)] . T = det(A,B,T) |T|^2. The spread test
+    // needs at most spread |A| |B| |T|^3 on the right, so dividing
+    // both sides by |T|^2 gives a sufficient first-jet condition.
+    fn plane_angle(&self, pair: Pair, budget: &mut Budget) -> Option<()> {
+        if self.legs.len() != 2
+            || self.legs.iter().any(|l| l.stalled)
+            || !self.kinks.is_empty()
+            || !matches!(self.curve, Curve::Circle(_) | Curve::Ellipse(_))
+        {
+            return None;
+        }
+        let (a, b) = (self.legs.get(pair.a)?, self.legs.get(pair.b)?);
+        let (plane, wall) = match (a.surface, b.surface) {
+            (Surface::Plane(_), Surface::Nurbs(_)) => (a, b),
+            (Surface::Nurbs(_), Surface::Plane(_)) => (b, a),
+            _ => return None,
+        };
+        let Curve2::Nurbs(q) = wall.pc else {
+            return None;
+        };
+        if q.weights().is_some()
+            || q.domain().min() > self.lo
+            || q.domain().max() < self.hi
+            || q.points().len() <= q.degree() + 1
+            || q.degree() > 16
+        {
+            return None;
+        }
+        let axis = plane
+            .surface
+            .normal_over(Extent2d::from_bounds(0., 0., 1., 1.)?)?;
+        let limit = Ivl::from(pair.spread) * Ivl::from(length_hi(axis));
+        let mut sign = 0;
+        let mut chart = crate::gaps::compose::Chart::default();
+        for j in q.degree()..q.points().len() {
+            let (lo, hi) = (
+                q.knots().get(j)?.max(self.lo),
+                q.knots().get(j + 1)?.min(self.hi),
+            );
+            if hi <= lo {
+                continue;
+            }
+            let controls = q.points().get(j - q.degree()..=j)?;
+
+            let mut work = vec![(lo, hi, 0)];
+            while let Some((a, b, depth)) = work.pop() {
+                budget.charge(2).ok()?;
+                let (x, y) = if depth == 0 {
+                    {
+                        let [x, y] = direction::uv_box(controls)?;
+                        (x, y)
+                    }
+                } else {
+                    let h = wall.pc.enclose_over(a, b);
+                    (h.x, h.y)
+                };
+                let tangent = self.curve.enclose_jet_over(a, b).d[0];
+                let check = |normal: Vec3<Ivl>| {
+                    let det = axis.cross(normal).dot(tangent);
+                    let m =
+                        (limit * Ivl::from(length_hi(normal)) * Ivl::from(length_hi(tangent))).hi;
+                    if !det.is_finite() || !m.is_finite() {
+                        0
+                    } else if det.lo > m {
+                        1
+                    } else if det.hi < -m {
+                        -1
+                    } else {
+                        0
+                    }
+                };
+                let mut s = chart.normal(wall.surface, x, y).map_or(0, check);
+                if s == 0 {
+                    s = wall
+                        .surface
+                        .normal_over(Extent2d::from_bounds(x.lo, y.lo, x.hi, y.hi)?)
+                        .map_or(0, check);
+                }
+                if s == 0 {
+                    let mid = (a + b) * 0.5;
+                    if depth == 4 || !(mid > a && b > mid) {
+                        return None;
+                    }
+                    work.push((mid, b, depth + 1));
+                    work.push((a, mid, depth + 1));
+                } else if sign == 0 || sign == s {
+                    sign = s;
+                } else {
+                    return None;
+                }
+            }
+        }
+        (sign != 0).then_some(())
+    }
+    /// Test local hulls before the global subdivision. The same
+    /// separation must hold on every active span. This uses precisely
+    /// the factors and margin of `Leaves::test`, with the additional
+    /// requirement that a single separating inequality hold globally.
+    fn ordered_spans(&self, ask: &[usize], budget: &mut Budget) -> Option<()> {
+        if self.legs.len() != 2 || !self.kinks.is_empty() {
+            return None;
+        }
+        let [k] = ask else { return None };
+        let pair = *self.pairs.get(*k)?;
+        if sector::kept(self, pair, budget).is_some() {
+            return Some(());
+        }
+        if self.end_row(pair, budget).is_some() {
+            return Some(());
+        }
+        if self.plane_angle(pair, budget).is_some() {
+            return Some(());
+        }
+        match self.curve {
+            // Knot density alone says nothing about either normal. On
+            // analytic and procedural charts the ordinary turning runs
+            // can certify many spans at once, even on a long screw sweep.
+            Curve::Nurbs(c)
+                if self
+                    .legs
+                    .iter()
+                    .any(|leg| matches!(leg.surface, Surface::Nurbs(_)))
+                    && self.lo >= c.domain().min()
+                    && self.hi <= c.domain().max()
+                    && c.points().len() > c.degree() + 1 =>
+            {
+                let ends = c.knots().get(c.degree() + 1..=c.points().len())?;
+                self.ordered_intervals(ask, pair, ends.iter().copied(), budget)
+            }
+            // A conic has no knots to guide subdivision. On a
+            // multi-span chart its slope test can enclose second
+            // derivatives over the whole surface. Try angular cells
+            // first, using the same certified first-order test.
+            // A seam of one surface uses the ordinary normal test.
+            Curve::Circle(_) | Curve::Ellipse(_)
+                if self.legs.get(pair.a)?.fin.face != self.legs.get(pair.b)?.fin.face
+                    && self.legs.iter().any(|leg| {
+                        use scx_nurbs_surface::ParamAxis::{U, V};
+                        matches!(leg.surface, Surface::Nurbs(n)
+                    if n.points().nrows() > 2*(n.degree(U)+1)
+                    || n.points().ncols() > 2*(n.degree(V)+1))
+                    }) =>
+            {
+                let cells = ((self.hi - self.lo).abs() * 16. / std::f64::consts::PI)
+                    .ceil()
+                    .clamp(2., 64.) as usize;
+                let ends = (1..=cells).map(|i| {
+                    if i == cells {
+                        self.hi
+                    } else {
+                        self.along(i as f64 / cells as f64)
+                    }
+                });
+                self.ordered_intervals(ask, pair, ends, budget)
+            }
+            _ => None,
+        }
+    }
+
+    // A line or conic arc can run along a rational end row.
+    // The projected dot product is linear in that row's normal
+    // numerator. Negative everywhere implies opposed departures.
+    fn end_row(&self, pair: Pair, budget: &mut Budget) -> Option<()> {
+        use scx_nurbs_surface::{
+            Boundary::{UMax, UMin, VMax, VMin},
+            ParamAxis::{U, V},
+        };
+        if !matches!(
+            self.curve,
+            Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_)
+        ) {
+            return None;
+        }
+        let [a, b] = [self.legs.get(pair.a)?, self.legs.get(pair.b)?];
+        let (leg, other) = if matches!(a.surface, Surface::Nurbs(_)) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (Surface::Nurbs(n), Curve2::Nurbs(pc)) = (leg.surface, leg.pc) else {
+            return None;
+        };
+        if leg.stalled
+            || other.stalled
+            || leg.fin.face == other.fin.face
+            || !matches!(
+                other.surface,
+                Surface::Torus(_) | Surface::Cylinder(_) | Surface::Plane(_)
+            )
+            || pc.weights().is_some()
+            || !pc.knot_vector().is_clamped()
+            || pc.degree() == 0
+            || pc.domain().min() > self.lo
+            || pc.domain().max() < self.hi
+            || !((n.degree(V) == 2 && n.points().ncols() == 3)
+                || (n.degree(U) == 2 && n.points().nrows() == 3))
+        {
+            return None;
+        }
+        let rect = n.domain();
+        budget
+            .charge((pc.points().len() as u64).saturating_add(2))
+            .ok()?;
+        let (mut x0, mut x1, mut y0, mut y1) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for &[x, y] in pc.points() {
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+        let (side, lo, hi) = if y0 == y1 && x0 < x1 {
+            (
+                if y0 == rect.y_min() {
+                    VMin
+                } else if y0 == rect.y_max() {
+                    VMax
+                } else {
+                    return None;
+                },
+                x0,
+                x1,
+            )
+        } else if x0 == x1 && y0 < y1 {
+            (
+                if x0 == rect.x_min() {
+                    UMin
+                } else if x0 == rect.x_max() {
+                    UMax
+                } else {
+                    return None;
+                },
+                y0,
+                y1,
+            )
+        } else {
+            return None;
+        };
+        let t = self.curve.enclose_jet_over(self.lo, self.hi).d[0];
+        let b = leg_normal(other, self.lo, self.hi)?.vec().cross(t) * other.sense;
+        let meets = |p: Vec3<Ivl>| {
+            let d = b.dot(p.cross(t) * leg.sense);
+            d.is_finite() && d.hi < 0.
+        };
+        // A clamped, positive-degree polynomial pcurve has
+        // positive total basis weight off its first (last) pole
+        // at every interior parameter. A unique minimum on an
+        // end pole thus excludes the stationary corner along the
+        // whole open trim, also for the reverse parameterization.
+        let axis = match side {
+            VMax | VMin => 0,
+            UMax | UMin => 1,
+        };
+        let open = pc
+            .points()
+            .iter()
+            .skip(1)
+            .all(|p| p.get(axis).is_some_and(|&x| x > lo))
+            || pc
+                .points()
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|p| p.get(axis).is_some_and(|&x| x > lo));
+        crate::fold::boundary_normals(open, n, side, lo, hi, meets, budget)
+    }
+    fn ordered_intervals(
+        &self,
+        ask: &[usize],
+        pair: Pair,
+        ends: impl Iterator<Item = f64>,
+        budget: &mut Budget,
+    ) -> Option<()> {
+        let mut a = self.lo;
+        let sides = across::Sides::select(self, pair);
+        let (mut opposed, mut left, mut right) = (true, true, true);
+        for t in ends {
+            let b = self.hi.min(t);
+            if b <= a {
+                continue;
+            }
+            let (s, c, m) = if budget.remaining() >= 2
+                && let Some(values) = sides
+                    .as_ref()
+                    .and_then(|side| side.parts(self, pair, a, b))
+                    .filter(|&(s, c, m)| {
+                        s.is_finite()
+                            && c.is_finite()
+                            && m.is_finite()
+                            && (opposed && c.hi < 0. || left && s.lo > m || right && s.hi < -m)
+                    }) {
+                budget.charge(2).ok()?;
+                values
+            } else {
+                let at = self.enclose(a, b, ask, budget).ok()?;
+                at.parts(*at.p.get(pair.a)?, *at.p.get(pair.b)?, pair.spread)
+            };
+            if !(s.is_finite() && c.is_finite() && m.is_finite()) {
+                return None;
+            }
+            opposed &= c.hi < 0.;
+            left &= s.lo > m;
+            right &= s.hi < -m;
+            if !(opposed || left || right) {
+                return None;
+            }
+            if b == self.hi {
+                return Some(());
+            }
+            a = b;
+        }
+        None
+    }
     /// The certificate over the whole interval for the pairs `ask` (indices into
     /// [`Edgewise::pairs`]), one unit of `budget` per fin enclosure, read or not; pieces in
     /// order from the start, so the answer is the same on every run. A set `stop` ends it at
@@ -413,6 +746,32 @@ impl<'a> Edgewise<'a> {
         let ask: Vec<usize> = ask.iter().copied().filter(|&k| !self.opposed(k)).collect();
         if ask.is_empty() {
             return Verdict::Kept;
+        }
+        // Try only sufficient tests. If an attempted proof runs out of
+        // work, no other test may spend another allowance on the edge.
+        let exhausted = |b: &Budget| stop.is_set() || b.used() > b.limit();
+        for prove in [
+            ident::kept,
+            chain::kept,
+            crossbar::kept,
+            rail::kept,
+            crossbar::rim::kept,
+        ] {
+            if exhausted(budget) {
+                return open(self.lo, self.hi, Why::Exhausted);
+            }
+            if prove(self, budget).is_some() {
+                return Verdict::Kept;
+            }
+        }
+        if exhausted(budget) {
+            return open(self.lo, self.hi, Why::Exhausted);
+        }
+        if self.ordered_spans(&ask, budget).is_some() {
+            return Verdict::Kept;
+        }
+        if exhausted(budget) {
+            return open(self.lo, self.hi, Why::Exhausted);
         }
         // A two-fin circle about the axis its faces turn about: the order at the middle is
         // the order all round (PF5220, [`coaxial`]), chosen by the geometry before any piece.
@@ -1013,8 +1372,15 @@ fn kinks(curve: &Curve, lo: f64, hi: f64) -> Vec<f64> {
     let p = n.degree();
     let mut out: Vec<f64> = Vec::new();
     let knots = n.knots();
+    // Exclude whole runs at either end. Inside the open
+    // interval every multiple knot still has all its copies, and
+    // jumps receives the same global first index as a full scan.
+    let first = knots.partition_point(|&k| k <= lo);
     let mut run = (f64::NAN, 0usize);
-    for (i, &k) in knots.iter().enumerate() {
+    for (i, &k) in knots.iter().enumerate().skip(first) {
+        if k >= hi {
+            break;
+        }
         run = if k == run.0 { (k, run.1 + 1) } else { (k, 1) };
         // The run's last copy is `i`; `i + 1 - run` its first.
         if run.1 == p.max(1) && lo < k && k < hi && jumps(n, k, (i + 1).saturating_sub(run.1)) {
@@ -1061,15 +1427,57 @@ pub(crate) fn bends(curve: &Curve, lo: f64, hi: f64) -> Vec<f64> {
     }
 }
 
-/// [`bends`] for a spline.
-fn spline_bends(n: &scx_nurbs::NurbsCurve<3>, lo: f64, hi: f64) -> Vec<f64> {
-    if n.weights()
-        .is_some_and(|w| w.iter().any(|&w| w <= 0.0 || w.is_nan()))
-    {
-        return Vec::new();
+type Spline = scx_nurbs::NurbsCurve<3>;
+type Prefix = std::sync::OnceLock<Vec<f64>>;
+
+/// One check can see many intervals on the very same immutable spline.
+/// A key only locates a candidate. The owner is borrowed for this check
+/// and verified by pointer identity before consulting its prefix.
+#[derive(Default)]
+struct Turns<'a>(std::collections::BTreeMap<usize, (&'a Spline, Prefix)>);
+impl<'a> Turns<'a> {
+    fn new(edges: &[Edge<'a>]) -> Self {
+        if edges.len() < 2 {
+            return Self::default();
+        }
+        let mut rows = std::collections::BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut left = 65536usize;
+        for edge in edges {
+            let EdgeShape::Curve {
+                curve: Curve::Nurbs(n),
+                interval,
+            } = edge.shape()
+            else {
+                continue;
+            };
+            let count = n.points().len();
+            if count < 32 || count > left {
+                continue;
+            }
+            let knots = n.knots();
+            let first = knots.partition_point(|&k| k <= interval.min());
+            if knots.get(first).is_none_or(|&k| k >= interval.max()) {
+                continue;
+            }
+            let key = std::sync::Arc::as_ptr(n) as usize;
+            if !seen.insert(key) {
+                rows.entry(key).or_insert_with(|| {
+                    left -= count;
+                    (n.as_ref(), Prefix::new())
+                });
+            }
+        }
+        Self(rows)
     }
+    fn get(&self, n: &Spline) -> Option<&Prefix> {
+        let (owner, v) = self.0.get(&(std::ptr::from_ref(n) as usize))?;
+        std::ptr::eq(*owner, n).then_some(v)
+    }
+}
+
+fn prefix(n: &Spline) -> Vec<f64> {
     let pts = n.points();
-    let p = n.degree();
     // The turn at each control point: between the last non-zero leg before it and the
     // first after it (zero where there is none).
     let leg = |i: usize| -> Option<Vec3> {
@@ -1077,30 +1485,57 @@ fn spline_bends(n: &scx_nurbs::NurbsCurve<3>, lo: f64, hi: f64) -> Vec<f64> {
         let d = Vec3::new(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
         (d.length() > 0.0).then_some(d)
     };
-    let mut turn = vec![0.0; pts.len()];
+    let mut upto = Vec::with_capacity(pts.len());
+    let mut sum = 0.0;
     let mut before: Option<Vec3> = None;
     for i in 0..pts.len().saturating_sub(1) {
         if let Some(d) = leg(i) {
-            if let (Some(b), Some(t)) = (before, turn.get_mut(i)) {
-                *t = fmath::atan2(b.cross(d).length(), b.dot(d));
+            if let Some(b) = before {
+                sum += fmath::atan2(b.cross(d).length(), b.dot(d));
             }
             before = Some(d);
         }
-    }
-    // The running sum of turns through control point `i`.
-    let mut upto = Vec::with_capacity(turn.len());
-    let mut sum = 0.0;
-    for t in &turn {
-        sum += t;
         upto.push(sum);
     }
-    let through = |i: usize| upto.get(i.min(upto.len().saturating_sub(1))).copied();
+    upto.push(sum);
+    upto
+}
+
+/// [`bends`] for a spline.
+fn spline_bends(n: &Spline, lo: f64, hi: f64) -> Vec<f64> {
+    from_prefix(n, lo, hi, None)
+}
+fn from_prefix(n: &Spline, lo: f64, hi: f64, shared: Option<&Prefix>) -> Vec<f64> {
+    // A cut must be at a knot strictly inside the active interval.
+    // A trimmed edge on a single span cannot have one. Avoid walking
+    // the entire parent spline and computing every control leg's turn.
     let knots = n.knots();
+    let first = knots.partition_point(|&k| k <= lo);
+    if knots.get(first).is_none_or(|&k| k >= hi) {
+        return Vec::new();
+    }
+    if n.weights()
+        .is_some_and(|w| w.iter().any(|&w| w <= 0.0 || w.is_nan()))
+    {
+        return Vec::new();
+    }
+    let p = n.degree();
+    let local;
+    let upto = if let Some(row) = shared {
+        row.get_or_init(|| prefix(n))
+    } else {
+        local = prefix(n);
+        &local
+    };
+    let through = |i: usize| upto.get(i.min(upto.len().saturating_sub(1))).copied();
     let mut out = Vec::new();
     // The first control point the current run's first span depends on.
     let mut from: Option<usize> = None;
-    for (j, w) in knots.windows(2).enumerate() {
+    for (j, w) in knots.windows(2).enumerate().skip(first.saturating_sub(1)) {
         let [a, b] = *w else { continue };
+        if a >= hi {
+            break;
+        }
         // Span `j` is `[a, b]`, on control points `j - p ..= j`.
         if b <= a || b <= lo || a >= hi {
             continue;
@@ -1408,12 +1843,16 @@ impl Leaves {
 
     /// `S`, `C` and the margin `m` of the leavings `pa`, `pb` with spread `w`.
     fn parts(&self, pa: Vec3<Ivl>, pb: Vec3<Ivl>, w: f64) -> (Ivl, Ivl, f64) {
-        let sine = pa.cross(pb).dot(self.t);
+        Self::parts_with(self.t, pa, pb, w)
+    }
+
+    fn parts_with(t: Vec3<Ivl>, pa: Vec3<Ivl>, pb: Vec3<Ivl>, w: f64) -> (Ivl, Ivl, f64) {
+        let sine = pa.cross(pb).dot(t);
         let cosine = pa.dot(pb);
         let m = (Ivl::from(w)
             * Ivl::from(length_hi(pa))
             * Ivl::from(length_hi(pb))
-            * Ivl::from(length_hi(self.t)))
+            * Ivl::from(length_hi(t)))
         .hi;
         (sine, cosine, m)
     }
@@ -1458,6 +1897,8 @@ pub(crate) fn run(
         .filter(|e| e.fins().len() >= 2 && matches!(e.shape(), EdgeShape::Curve { .. }))
         .collect();
     let n = edges.len();
+    stop.check().map_err(|_| CheckError::Cancelled)?;
+    let turns = Turns::new(&edges);
     for (i, edge) in edges.into_iter().enumerate() {
         stop.check().map_err(|_| CheckError::Cancelled)?;
         let share = budget.remaining() / (n - i) as u64;
@@ -1467,7 +1908,7 @@ pub(crate) fn run(
         if let Some(known) = reuse.as_ref().and_then(|p| p.order(edge.id(), share)) {
             sub = known;
         } else {
-            one(edge, zone, contact, scope, proofs, &mut sub, stop, &mut out);
+            one(edge, zone, contact, scope, proofs, &mut sub, stop, &mut out, &turns);
         }
         if let Some(p) = reuse {
             p.keep_order(edge.id(), sub);
@@ -1532,9 +1973,10 @@ fn one(
     budget: &mut Budget,
     stop: &Stop,
     out: &mut Found,
+    turns: &Turns<'_>,
 ) {
     let id = edge.id();
-    let Some(w) = Edgewise::new(edge, zone) else {
+    let Some(w) = Edgewise::with_turns(edge, zone, turns) else {
         let at = match edge.shape() {
             EdgeShape::Curve { interval, .. } => Ivl::new(interval.min(), interval.max()),
             EdgeShape::Collapsed => Ivl::from(0.0),
@@ -2490,6 +2932,25 @@ mod tests {
                 NurbsCurve::new(KnotVector::new(2, knots).unwrap(), pts, Some(weights)).unwrap(),
             ))
         };
+        let helix = circle(20);
+        for span in 0..80 {
+            let a = f64::from(span);
+            assert!(bends(&helix, a, a + 1.0).is_empty());
+            assert!(bends(&helix, a + 0.25, a + 0.75).is_empty());
+        }
+        if let Curve::Nurbs(n) = &helix {
+            let shared = super::Prefix::new();
+            assert!(super::from_prefix(n, 2., 3., Some(&shared)).is_empty());
+            assert!(shared.get().is_none());
+            for (lo, hi) in [(40., 44.), (1.25, 55.8), (0., 80.), (28., 30.), (71., 79.)] {
+                assert_eq!(
+                    super::from_prefix(n, lo, hi, Some(&shared)),
+                    bends(&helix, lo, hi)
+                );
+            }
+            assert!(shared.get().is_some());
+        }
+        assert_eq!(bends(&helix, 40.0, 44.0), vec![42.0]);
         assert_eq!(bends(&circle(1), 0.0, 4.0), vec![2.0]);
         assert_eq!(bends(&circle(3), 0.0, 12.0), vec![2.0, 4.0, 6.0, 8.0, 10.0]);
         assert_eq!(bends(&circle(3), 1.0, 5.0), vec![3.0]);
@@ -2723,6 +3184,41 @@ mod tests {
                 assert_eq!(budget.used(), 7 + told);
             }
         }
+    }
+
+    /// Refining only an edge gives neither incident chart more detail.
+    /// The planes have constant normals. The ordinary enclosure proves
+    /// the entire interval within a small grant, regardless of the number
+    /// of knots in the line's exact spline representation.
+    #[test]
+    fn a_refined_edge_between_planes_keeps_its_small_grant() {
+        use super::{Verdict, Why};
+
+        let body = kinked::finish(generate(Kind::Block, 0, 1).unwrap().draft);
+        let edge = body.edges().find(|e| e.fins().len() == 2).unwrap();
+        let mut w = Edgewise::new(edge, body.resolution().zone().mm()).unwrap();
+        let (lo, hi) = (w.lo, w.hi);
+        let at = |i| lo + (hi - lo) * f64::from(i) / 128.;
+        let mut knots = vec![lo];
+        knots.extend((0..=128).map(at));
+        knots.push(hi);
+        let poles = (0..=128).map(|i| w.curve.point(at(i)).to_array()).collect();
+        let spline = Curve::Nurbs(Arc::new(
+            NurbsCurve::new(KnotVector::new(1, knots).unwrap(), poles, None).unwrap(),
+        ));
+        w.curve = &spline;
+        w.kinks = kinks(&spline, lo, hi);
+        w.bends = bends(&spline, lo, hi);
+        let mut work = Budget::new(8);
+        assert_eq!(w.certify(&[0], &mut work, &Stop::new()), Verdict::Kept);
+        assert!((1..=8).contains(&work.used()));
+        assert!(matches!(
+            w.certify(&[0], &mut Budget::new(0), &Stop::new()),
+            Verdict::Open {
+                why: Why::Exhausted,
+                ..
+            }
+        ));
     }
 
     /// An edge of a block, one use straight along a net of 4,096 spans in the other face's own

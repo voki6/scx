@@ -68,6 +68,7 @@ mod view;
 pub use body::{FaceNode, FaceTree};
 pub use boundary::{PaidRegion, UvSide};
 pub use brep::Brep;
+pub use cells::knot_point;
 pub use changes::{
     Carry, Changes, Coincidence, EntityChanges, KeptIndex, LineageError, Merge, Operand, Origin,
     Origins, Split, Touch, Tracked, carry,

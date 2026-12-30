@@ -2800,14 +2800,22 @@ pub(super) fn image_gap(
     span: (f64, f64),
     zone: f64,
     cap: f64,
-    tick: impl FnMut() -> Option<()>,
+    mut tick: impl FnMut() -> Option<()>,
 ) -> Option<f64> {
-    gap_by(surface, pcurve, curve, span, cap, tick, |at_m, term| {
-        term <= zone.max(at_m)
-    })
+    gap_by(
+        surface,
+        pcurve,
+        curve,
+        span,
+        cap,
+        |_| tick(),
+        |at_m, term| term <= zone.max(at_m),
+    )
 }
 
-/// [`image_gap`] with each piece halved until its bound is under `cap` (module doc,
+/// Try the common polynomial enclosure before the walk where it has a separate share.
+/// With a tight grant use it only if the ordinary walk cannot finish.
+/// Otherwise use [`image_gap`] with each piece halved until its bound is under `cap` (module doc,
 /// "Measured edges"): `None` where the budget runs out, an enclosure fails, or a piece's
 /// middle is measured at `cap` or past it.
 fn image_gap_under(
@@ -2818,16 +2826,51 @@ fn image_gap_under(
     cap: f64,
     budget: &mut Budget,
 ) -> Option<f64> {
+    // Keep an ordinary band count for the measurement, also when a
+    // single span needs bisections. The count is a reserve, not an
+    // upper bound on the adaptive walk. Charge failed trials as well.
+    let candidate = matches!(pcurve, Curve2::Nurbs(_))
+        && matches!(surface, Surface::Nurbs(_))
+        && matches!(curve, Curve::Circle(_) | Curve::Ellipse(_));
+    let common = |share: &mut Budget| {
+        crate::gaps::compose::conic::upper(surface, pcurve, curve, span, cap, share)
+    };
+    let left = budget.remaining();
+    let spare = left.saturating_sub(MAX_PIECES as u64);
+    let grant = spare.min(left / FIRST_PIECES as u64).min(MAX_PIECES as u64);
+    if candidate
+        && grant > 0
+        && let Some(bound) = Finer::of(grant).prove(budget, common)
+    {
+        return Some(bound);
+    }
+
+    // With no spare, the ordinary walk goes first. Every pending
+    // interval needs at least one more tick, even a rounded-empty
+    // one. Only once the walk cannot finish can we spend its balance
+    // on a single proof of the whole span.
+    let mut late = candidate && grant == 0;
+    let mut bound = None;
     let up = 1.0 + 16.0 * f64::EPSILON;
-    gap_by(
+    let measured = gap_by(
         surface,
         pcurve,
         curve,
         span,
         cap,
-        || budget.charge(1).ok(),
+        |pending| {
+            if late && budget.remaining() < pending as u64 && budget.remaining() > 0 {
+                late = false;
+                bound = common(budget);
+                if bound.is_some() || budget.used() > budget.limit() {
+                    return None;
+                }
+            }
+            budget.charge(1).ok()
+        },
         |at_m, term| (at_m + term) * up < cap,
-    )
+    );
+    measured.or(bound)
 }
 
 /// `x` grown by a bound `pad`, a procedural net's (module doc, "Procedural nets") or a cut's
@@ -2980,13 +3023,13 @@ fn gap_by(
     curve: &Curve,
     (t0, t1): (f64, f64),
     cap: f64,
-    mut tick: impl FnMut() -> Option<()>,
+    mut tick: impl FnMut(usize) -> Option<()>,
     settled: impl Fn(f64, f64) -> bool,
 ) -> Option<f64> {
     if !t0.is_finite() || !t1.is_finite() || t1 <= t0 || !cap.is_finite() {
         return None;
     }
-    let on = unrolled(surface, pcurve, (t0, t1), &mut tick)?;
+    let on = unrolled(surface, pcurve, (t0, t1), || tick(0))?;
     let surface = &*on.surface;
     let up = 1.0 + 16.0 * f64::EPSILON;
     let mut worst = 0.0f64;
@@ -3003,7 +3046,7 @@ fn gap_by(
         })
         .collect();
     while let Some((a, b)) = todo.pop() {
-        tick()?;
+        tick(todo.len() + 1)?;
         if !a.is_finite() || !b.is_finite() || b < a {
             return None;
         }
@@ -4236,6 +4279,249 @@ mod tests {
     use scx_num::domain::ParamDomain;
 
     use super::*;
+
+    // The cubic Hermite chart edge of a ruled wall interpolates the
+    // circle's position and tangent at both ends, but misses in between.
+    #[test]
+    fn a_conic_and_a_ruled_wall_keep_their_common_parameter() {
+        use scx_num::{
+            frame::{Frame, Sense},
+            units::Length,
+            vector3d::Point3,
+        };
+        use scx_nurbs::{KnotVector, NurbsCurve};
+        use scx_nurbs_surface::Net;
+        use std::sync::Arc;
+        let end = 0.12_f64;
+        let frame = Frame::new(Point3::new(0., 0., 0.), Vec3::Z, Vec3::X).unwrap();
+        let circle = Curve::Circle(
+            scx_curve::Circle::new(frame, Length::from_mm(1.), Sense::Forward).unwrap(),
+        );
+        let knots = |b| KnotVector::new(1, vec![0., 0., b, b]).unwrap();
+        let cubic = KnotVector::new(3, vec![0., 0., 0., 0., 1., 1., 1., 1.]).unwrap();
+        let (s, c) = fmath::sin_cos(end);
+        let h = end / 3.;
+        let poles = [[1., 0.], [1., h], [c + h * s, s - h * c], [c, s]];
+        let net = Net::new(
+            4,
+            2,
+            poles
+                .into_iter()
+                .flat_map(|[x, y]| [[x, y, 0.], [x, y, 1.]])
+                .collect(),
+        )
+        .unwrap();
+        let wall = Surface::Nurbs(Arc::new(
+            scx_nurbs_surface::NurbsSurface::new(cubic, knots(1.), net, None).unwrap(),
+        ));
+        let uv = Curve2::Nurbs(Arc::new(
+            NurbsCurve::new(knots(end), vec![[0., 0.], [1., 0.]], None).unwrap(),
+        ));
+        let gap = |cap, b: &mut Budget| image_gap_under(&wall, &uv, &circle, (0., end), cap, b);
+        // A generous grant takes the shortcut immediately. A tight
+        // one recovers only after the pending work cannot fit.
+        let mut normal = Budget::new(MAX_PIECES as u64 * 2);
+        let direct = gap(1e-5, &mut normal).unwrap();
+        assert_eq!(normal.used(), 1);
+        let mut budget = Budget::new(16);
+        let certified = gap(1e-5, &mut budget).unwrap();
+        assert_eq!(direct, certified);
+        assert!(budget.used() > 1 && budget.used() <= budget.limit());
+        assert!(certified > 5e-7 && certified < 1e-5);
+        assert!(gap(4e-7, &mut Budget::unlimited()).is_none());
+        assert!(gap(1e-5, &mut Budget::new(0)).is_none());
+    }
+    // The chord has one trim span. The wall is the same when divided
+    // in the middle, but the control hull then crosses a surface knot.
+    #[test]
+    fn one_span_keeps_the_ordinary_measurements_bisections() {
+        use scx_num::{
+            frame::{Frame, Sense},
+            units::Length,
+            vector3d::Point3,
+        };
+        use scx_nurbs::{KnotVector, NurbsCurve};
+        use scx_nurbs_surface::{Net, NurbsSurface};
+        use std::sync::Arc;
+        let end = 0.01;
+        let frame = Frame::new(Point3::ORIGIN, Vec3::Z, Vec3::X).unwrap();
+        let circle = Curve::Circle(
+            scx_curve::Circle::new(frame, Length::from_mm(1.), Sense::Forward).unwrap(),
+        );
+        let k = |to| KnotVector::new(1, vec![0., 0., to, to]).unwrap();
+        let uv = Curve2::Nurbs(Arc::new(
+            NurbsCurve::new(k(end), vec![[0., 0.], [1., 0.]], None).unwrap(),
+        ));
+        let span = (0., end);
+        let sag = 1. - fmath::cos(end / 2.);
+        let at = |t| {
+            let a = circle.point(0.);
+            let p = a + (circle.point(end) - a) * t;
+            [p.to_array(), (p + Vec3::Z).to_array()]
+        };
+        for divided in [true, false] {
+            let (knots, points) = if divided {
+                (
+                    KnotVector::new(1, vec![0., 0., 0.5, 1., 1.]).unwrap(),
+                    [at(0.), at(0.5), at(1.)].concat(),
+                )
+            } else {
+                (k(1.), [at(0.), at(1.)].concat())
+            };
+            let net = Net::new(points.len() / 2, 2, points).unwrap();
+            let wall = Surface::Nurbs(Arc::new(
+                NurbsSurface::new(knots, k(1.), net, None).unwrap(),
+            ));
+            for scale in [1.001, 1.00001] {
+                let cap = sag * scale;
+                let mut trial = Budget::unlimited();
+                let yes =
+                    crate::gaps::compose::conic::upper(&wall, &uv, &circle, span, cap, &mut trial);
+                assert!(yes.is_none());
+                // With no inner knot the proof gets past the cell
+                // test but fails to enclose the gap under the cap.
+                if divided {
+                    assert_eq!(trial.used(), 1);
+                } else {
+                    assert!(trial.used() > 1);
+                }
+                let old = |budget: &mut Budget| {
+                    let up = 1. + 16. * f64::EPSILON;
+                    gap_by(
+                        &wall,
+                        &uv,
+                        &circle,
+                        span,
+                        cap,
+                        |_| budget.charge(1).ok(),
+                        |at_m, term| (at_m + term) * up < cap,
+                    )
+                };
+                let mut full = Budget::unlimited();
+                let expected = old(&mut full).unwrap();
+                let least = full.used();
+                let mut exact = Budget::new(least);
+                let actual = image_gap_under(&wall, &uv, &circle, span, cap, &mut exact);
+                assert!(least > FIRST_PIECES as u64);
+                assert!(old(&mut Budget::new(least - 1)).is_none());
+                // The ordinary walk cannot finish below this grant.
+                // Its last attempt at a whole-span proof may itself
+                // run out. Record that first refused charge only once.
+                for left in 0..least {
+                    let mut short = Budget::new(left);
+                    assert!(image_gap_under(&wall, &uv, &circle, span, cap, &mut short).is_none());
+                    assert_eq!(short.used(), left + 1);
+                }
+                assert_eq!(actual, Some(expected));
+                assert_eq!(exact.used(), least);
+            }
+        }
+    }
+
+    /// Three quadratic pieces trace (t,t²/2) on the identity net. Both
+    /// knot lines at h and h²/2 are met at a trim knot. Moving the first
+    /// line into the last piece defeats just its common-cell proof.
+    #[test]
+    fn a_late_knot_crossing_preserves_the_tight_grant() {
+        use scx_num::{
+            frame::{Frame, Sense},
+            units::Length,
+            vector3d::Point3,
+        };
+        use scx_nurbs::{KnotVector, NurbsCurve};
+        use scx_nurbs_surface::{Net, NurbsSurface};
+        use std::sync::Arc;
+        let h = 1. / 16.;
+        let end = 2. * h;
+        let cap = 5e-4;
+        let knots = |k| KnotVector::new(1, vec![0., 0., k, 1., 1.]).unwrap();
+        let v = h * h / 2.;
+        let wall = |u| {
+            let poles = [0., u, 1.]
+                .into_iter()
+                .flat_map(|x| [0., v, 1.].map(|y| [x, y, 0.]))
+                .collect();
+            let net = Net::new(3, 3, poles).unwrap();
+            Surface::Nurbs(Arc::new(
+                NurbsSurface::new(knots(u), knots(v), net, None).unwrap(),
+            ))
+        };
+        let frame = Frame::new(Point3::new(0., 1., 0.), Vec3::Z, -Vec3::Y).unwrap();
+        let edge = Curve::Circle(
+            scx_curve::Circle::new(frame, Length::from_mm(1.), Sense::Forward).unwrap(),
+        );
+        let m = h / 2.;
+        let k = KnotVector::new(2, vec![0., 0., 0., m, m, h, h, end, end, end]).unwrap();
+        let control = |a: f64, b: f64| [a.midpoint(b), a * b / 2.];
+        let uv = Curve2::Nurbs(Arc::new(
+            NurbsCurve::new(
+                k,
+                vec![
+                    control(0., 0.),
+                    control(0., m),
+                    control(m, m),
+                    control(m, h),
+                    control(h, h),
+                    control(h, end),
+                    control(end, end),
+                ],
+                None,
+            )
+            .unwrap(),
+        ));
+        let common = |s: &Surface, to, limit, work: &mut Budget| {
+            crate::gaps::compose::conic::upper(s, &uv, &edge, (0., to), limit, work)
+        };
+        let mut work = Budget::unlimited();
+        let bound = common(&wall(h), end, cap, &mut work).unwrap();
+        assert!(bound >= end - fmath::sin(end));
+        assert!(common(&wall(h), end, 3e-4, &mut work).is_none());
+        let crossed = wall(1.5 * h);
+        assert!(common(&crossed, h, cap, &mut work).is_some());
+        let mut trial = Budget::unlimited();
+        assert!(common(&crossed, end, cap, &mut trial).is_none());
+        assert!(trial.used() >= 3);
+        // One cap needs the initial pieces alone. The other needs
+        // extra bisections. Find the old minimum from its actual walk.
+        for cap in [cap, 3.27e-4] {
+            let measure = |b: &mut Budget| {
+                let up = 1. + 16. * f64::EPSILON;
+                gap_by(
+                    &crossed,
+                    &uv,
+                    &edge,
+                    (0., end),
+                    cap,
+                    |_| b.charge(1).ok(),
+                    |at_m, term| (at_m + term) * up < cap,
+                )
+            };
+            let mut old = Budget::unlimited();
+            let expected = measure(&mut old).unwrap();
+            let least = old.used();
+            assert!(measure(&mut Budget::new(least - 1)).is_none());
+            let mut exact = Budget::new(least);
+            let got = image_gap_under(&crossed, &uv, &edge, (0., end), cap, &mut exact);
+
+            assert_eq!(got, Some(expected));
+            assert_eq!(exact.used(), least);
+            // A one-unit trial stops on its second charge. An unrestricted
+            // trial gets all the way to the last span. Both pay for work
+            // done, while the refused charge stays in the trial.
+            let mut more = Budget::new(MAX_PIECES as u64 + 1);
+            assert_eq!(
+                image_gap_under(&crossed, &uv, &edge, (0., end), cap, &mut more),
+                Some(expected)
+            );
+            assert_eq!(more.used(), least + 1);
+            let mut full = Budget::unlimited();
+            assert_eq!(
+                image_gap_under(&crossed, &uv, &edge, (0., end), cap, &mut full),
+                Some(expected)
+            );
+            assert_eq!(full.used(), least + trial.used());
+        }
+    }
 
     fn at(t: (f64, f64), laps: [i8; 2]) -> Piece {
         let uv = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap_or_else(|| unreachable!());

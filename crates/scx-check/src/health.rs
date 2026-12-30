@@ -78,8 +78,22 @@ pub(crate) fn run(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Vec<Finding>, CheckError> {
+    scan(body, scratch, proofs, budget, stop, 0..usize::MAX)
+}
+pub(crate) fn scan(
+    body: &Brep,
+    scratch: &mut Scratch,
+    proofs: Proofs,
+    budget: &mut Budget,
+    stop: &Stop,
+    range: core::ops::Range<usize>,
+) -> Result<Vec<Finding>, CheckError> {
+    // Split patches often refer to one immutable in-memory support.
+    // Reuse only its raw, pre-trim test within this one scan.
+    // Filtering corner and seam findings still belongs to each face.
+    let mut last: Option<(&NurbsSurface<3>, Health)> = None;
     let mut out = Vec::new();
-    for face in body.faces() {
+    for face in body.faces().skip(range.start).take(range.len()) {
         let surface = face.surface();
         let (tested, work) = match surface {
             Surface::Nurbs(n) => (Tested::Nurbs(n), n.points().points().len()),
@@ -90,23 +104,35 @@ pub(crate) fn run(
         let work = work as u64;
         stop.check().map_err(|_| CheckError::Cancelled)?;
         let exhausted = |e: Exhausted| CheckError::Exhausted { limit: e.limit };
-        let health = match tested.kept().then(|| bits(surface)).flatten() {
-            None => {
-                budget.charge(work).map_err(exhausted)?;
-                tested.health()
-            }
-            Some(bits) => {
-                let key = bits_key(&bits);
-                match scratch.memo_under::<Vec<u8>, Kept>(key, bits, proofs) {
-                    Memo::Hit(hit) => hit.charge(|w| budget.charge(w).map_err(exhausted))?.0,
-                    Memo::Miss(miss) => {
-                        budget.charge(work).map_err(exhausted)?;
-                        let health = tested.health();
-                        miss.keep(scratch, Kept(health.clone()), work);
-                        health
+        let health = if let Surface::Nurbs(n) = surface
+            && let Some((owner, value)) = &last
+            && same_net(owner, n)
+        {
+            budget.charge(work).map_err(exhausted)?;
+            value.clone()
+        } else {
+            let health = match tested.kept().then(|| bits(surface)).flatten() {
+                None => {
+                    budget.charge(work).map_err(exhausted)?;
+                    tested.health()
+                }
+                Some(bits) => {
+                    let key = bits_key(&bits);
+                    match scratch.memo_under::<Vec<u8>, Kept>(key, bits, proofs) {
+                        Memo::Hit(hit) => hit.charge(|w| budget.charge(w).map_err(exhausted))?.0,
+                        Memo::Miss(miss) => {
+                            budget.charge(work).map_err(exhausted)?;
+                            let health = tested.health();
+                            miss.keep(scratch, Kept(health.clone()), work);
+                            health
+                        }
                     }
                 }
+            };
+            if let Surface::Nurbs(n) = surface {
+                last = Some((n.as_ref(), health.clone()));
             }
+            health
         };
         for mut flaw in health.flaws {
             if matches!(flaw, Flaw::FlatCorner { .. }) {
@@ -578,6 +604,97 @@ impl Tested<'_> {
         match self {
             Self::Nurbs(n) => nurbs_health(n),
             Self::Procedural(p) => procedural_health(p),
+        }
+    }
+}
+
+// Immutable copies of the same support can have distinct addresses.
+// Match all geometry represented in the record and both control nets,
+// including signed zeros. Unknown formula provenance or a canal falls
+// through to the ordinary key. Neither a hash nor surface PartialEq
+// suffices to establish this equivalence.
+pub(crate) fn same_net(a: &NurbsSurface<3>, b: &NurbsSurface<3>) -> bool {
+    use scx_nurbs_surface::ParamAxis::{U, V};
+    if core::ptr::eq(a, b) {
+        return true;
+    }
+    if !core::ptr::eq(a, a.formula())
+        || !core::ptr::eq(b, b.formula())
+        || a.canal().is_some()
+        || b.canal().is_some()
+    {
+        return false;
+    }
+    let exact = |x: &[f64], y: &[f64]| {
+        x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits())
+    };
+    for axis in [U, V] {
+        if a.degree(axis) != b.degree(axis)
+            || a.period(axis).map(f64::to_bits) != b.period(axis).map(f64::to_bits)
+            || a.knot_vector(axis).is_periodic() != b.knot_vector(axis).is_periodic()
+            || !exact(a.knots(axis), b.knots(axis))
+        {
+            return false;
+        }
+    }
+    for (x, y) in a.side_origins().iter().zip(b.side_origins()) {
+        if x != y
+            || x.point().map(|p| p.map(f64::to_bits)) != y.point().map(|p| p.map(f64::to_bits))
+        {
+            return false;
+        }
+    }
+    if !exact(
+        a.points().points().as_flattened(),
+        b.points().points().as_flattened(),
+    ) {
+        return false;
+    }
+    match (
+        a.weights(),
+        b.weights(),
+        a.weighted_points(),
+        b.weighted_points(),
+    ) {
+        (None, None, None, None) => true,
+        (Some(w), Some(t), Some(p), Some(q)) => {
+            exact(w.points(), t.points())
+                && exact(p.points().as_flattened(), q.points().as_flattened())
+        }
+        _ => false,
+    }
+}
+#[cfg(test)]
+mod net_keys {
+    use super::*;
+    use scx_nurbs::KnotVector;
+    use scx_nurbs_surface::Net;
+    fn net(z: f64, w: f64, k: f64) -> NurbsSurface<3> {
+        let u = KnotVector::new(1, vec![0., 0., k, 1., 1.]).unwrap();
+        let v = KnotVector::new(1, vec![0., 0., 1., 1.]).unwrap();
+        let p = (0..6)
+            .map(|i| [f64::from(i / 2), f64::from(i % 2), z])
+            .collect();
+        NurbsSurface::new(
+            u,
+            v,
+            Net::new(3, 2, p).unwrap(),
+            Some(Net::new(3, 2, vec![w; 6]).unwrap()),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn exact_record_including_signed_zero_and_weights() {
+        let a = net(0., 0.9, 0.3);
+        let b = net(0., 0.9, 0.3);
+        assert!(same_net(&a, &b));
+        for other in [
+            net(-0., 0.9, 0.3),
+            net(0., 0.9_f64.next_up(), 0.3),
+            net(0., 0.9, 0.3_f64.next_up()),
+            a.clone().as_piece_of(std::sync::Arc::new(a.clone())),
+        ] {
+            assert!(!same_net(&a, &other));
         }
     }
 }
